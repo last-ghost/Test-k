@@ -89,13 +89,83 @@ jobs:
           fi
           curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s "${{ github.event.inputs.sukisu_branch }}"
 
-      - name: Fix MODULE_IMPORT_NS for Kernel 4.19
+      - name: Fix SukiSU-Nova Compatibility for Kernel 4.19
         working-directory: kernel
         run: |
-          if [ -f "drivers/kernelsu/core/init.c" ]; then
-            sed -i --follow-symlinks 's/^MODULE_IMPORT_NS(/\/\/ MODULE_IMPORT_NS(/g' drivers/kernelsu/core/init.c
-            grep -n "MODULE_IMPORT_NS" drivers/kernelsu/core/init.c || true
-          fi
+          python3 - <<'EOF'
+          import os, re
+
+          # 1. Fix MODULE_IMPORT_NS di drivers/kernelsu/core/init.c
+          init_file = "drivers/kernelsu/core/init.c"
+          if os.path.exists(init_file):
+              with open(init_file, "r") as f:
+                  content = f.read()
+              content = re.sub(r'^MODULE_IMPORT_NS\(', '// MODULE_IMPORT_NS(', content, flags=re.MULTILINE)
+              with open(init_file, "w") as f:
+                  f.write(content)
+              print("Patched init.c (MODULE_IMPORT_NS)")
+
+          # 2. Fix iopoll (5.1+) & remap_file_range (4.20+) di drivers/kernelsu/infra/file_wrapper.c
+          fw_file = "drivers/kernelsu/infra/file_wrapper.c"
+          if os.path.exists(fw_file):
+              with open(fw_file, "r") as f:
+                  content = f.read()
+
+              if "linux/version.h" not in content:
+                  content = "#include <linux/version.h>\n" + content
+
+              def wrap_func_by_name(src, func_regex, ver_major, ver_minor):
+                  m = re.search(func_regex, src, re.MULTILINE)
+                  if not m:
+                      return src, False
+                  brace_start = src.find("{", m.end())
+                  if brace_start == -1:
+                      return src, False
+                  depth = 0
+                  end_idx = brace_start
+                  while end_idx < len(src):
+                      if src[end_idx] == "{":
+                          depth += 1
+                      elif src[end_idx] == "}":
+                          depth -= 1
+                          if depth == 0:
+                              end_idx += 1
+                              break
+                      end_idx += 1
+                  if end_idx < len(src) and src[end_idx] == "\n":
+                      end_idx += 1
+                  block = src[m.start():end_idx]
+                  wrapped = (
+                      f"#if LINUX_VERSION_CODE >= KERNEL_VERSION({ver_major}, {ver_minor}, 0)\n"
+                      f"{block}"
+                      f"#endif\n"
+                  )
+                  return src[:m.start()] + wrapped + src[end_idx:], True
+
+              content, ok1 = wrap_func_by_name(
+                  content, r'^static\b[^\n;]*\biopoll\s*\(', 5, 1
+              )
+              content, ok2 = wrap_func_by_name(
+                  content, r'^static\b[^\n;]*\bremap_file_range\s*\(', 4, 20
+              )
+
+              content, n1 = re.subn(
+                  r'^([ \t]*if\s*\([^;\n]*->iopoll\b[^\n]*;)',
+                  r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n\1\n#endif',
+                  content,
+                  flags=re.MULTILINE,
+              )
+              content, n2 = re.subn(
+                  r'^([ \t]*if\s*\([^;\n]*->remap_file_range\b[^\n]*;)',
+                  r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\n\1\n#endif',
+                  content,
+                  flags=re.MULTILINE,
+              )
+
+              with open(fw_file, "w") as f:
+                  f.write(content)
+              print(f"Patched file_wrapper.c: func_iopoll={ok1}, func_remap={ok2}, assign_iopoll={n1}, assign_remap={n2}")
+          EOF
 
       - name: Auto-Patch SuSFS (Kernel 4.19)
         if: ${{ github.event.inputs.enable_susfs == 'true' }}
