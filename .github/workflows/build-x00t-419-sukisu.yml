@@ -119,20 +119,25 @@ jobs:
           with open("fs/namespace.c", "r") as f:
               content = f.read()
 
-          # Cek Hunk #7 (vfs_kern_mount)
-          pat7 = re.compile(r'^([ \t]*)mnt\s*=\s*alloc_vfsmnt\s*\(\s*name\s*\)\s*;', re.MULTILINE)
-          new_hunk7 = """#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-          \tif (unlikely(susfs_is_current_ksu_domain())) {
-          \t\tmnt = alloc_vfsmnt(name, true, 0);
+          # Fix Hunk #7 (cocok untuk argumen 'name' maupun 'fc->source ?: "none"')
+          pat7 = re.compile(r'^([ \t]*)mnt\s*=\s*alloc_vfsmnt\s*\(([^)]+)\)\s*;', re.MULTILINE)
+
+          def repl_hunk7(m):
+              arg = m.group(2).strip()
+              if "old->mnt_devname" in arg:
+                  return m.group(0)
+              return f"""#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          \tif (unlikely(susfs_is_current_ksu_domain())) {{
+          \t\tmnt = alloc_vfsmnt({arg}, true, 0);
           \t\tgoto bypass_orig_flow;
-          \t}
-          \tmnt = alloc_vfsmnt(name, false, 0);
+          \t}}
+          \tmnt = alloc_vfsmnt({arg}, false, 0);
           bypass_orig_flow:
           #else
-          \tmnt = alloc_vfsmnt(name);
+          \tmnt = alloc_vfsmnt({arg});
           #endif"""
 
-          # Cek Hunk #9 (clone_mnt)
+          # Fix Hunk #9 (clone_mnt)
           pat9 = re.compile(r'^([ \t]*)mnt\s*=\s*alloc_vfsmnt\s*\(\s*old->mnt_devname\s*\)\s*;', re.MULTILINE)
           new_hunk9 = """#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
           \tbool is_current_ksu_domain = susfs_is_current_ksu_domain();
@@ -163,23 +168,18 @@ jobs:
           \tmnt = alloc_vfsmnt(old->mnt_devname);
           #endif"""
 
-          c7 = len(pat7.findall(content))
-          c9 = len(pat9.findall(content))
+          content_new = pat7.sub(repl_hunk7, content, count=1)
+          assert content_new != content, "Hunk #7 gagal diterapkan!"
+          content = content_new
 
-          if c7 == 0 or c9 == 0:
-              print(f"Target tidak cocok (Hunk7={c7}, Hunk9={c9}). Isi alloc_vfsmnt di fs/namespace.c:")
-              for i, line in enumerate(content.splitlines(), 1):
-                  if "alloc_vfsmnt" in line:
-                      print(f"Line {i}: {line}")
-              sys.exit(1)
-
-          content = pat7.sub(new_hunk7, content, count=1)
-          content = pat9.sub(new_hunk9, content, count=1)
+          content_new = pat9.sub(new_hunk9, content, count=1)
+          assert content_new != content, "Hunk #9 gagal diterapkan!"
+          content = content_new
 
           with open("fs/namespace.c", "w") as f:
               f.write(content)
 
-          print("Berhasil menambal Hunk #7 dan Hunk #9 di fs/namespace.c!")
+          print("Berhasil menambal Hunk #7 (fc->source) dan Hunk #9 di fs/namespace.c!")
           EOF
             rm -f fs/namespace.c.rej
           fi
@@ -188,10 +188,7 @@ jobs:
           if [ -n "$REJ_FILES" ]; then
             echo "::warning::Masih ada file .rej tersisa:"
             echo "$REJ_FILES"
-            for f in $REJ_FILES; do
-              echo "=== $f ==="
-              cat "$f"
-            done
+            exit 1
           else
             echo "Semua patch SuSFS bersih tanpa .rej!"
           fi
