@@ -108,92 +108,100 @@ jobs:
                               f.write(new_src)
                           print(f"Patched MODULE_IMPORT_NS ({cnt}x) in {fname}")
 
-          # 2. Fix iopoll (5.1+) & remap_file_range (4.20+) di drivers/kernelsu/infra/file_wrapper.c
+          # 2. Fix iopoll (5.1+), remap_file_range (4.20+), dan -Wreturn-type di file_wrapper.c
           fw_file = os.path.realpath("drivers/kernelsu/infra/file_wrapper.c")
-          assert os.path.exists(fw_file), "file_wrapper.c tidak ditemukan!"
+          if os.path.exists(fw_file):
+              with open(fw_file, "r") as f:
+                  content = f.read()
 
-          with open(fw_file, "r") as f:
-              content = f.read()
+              header_patch = (
+                  "#include <linux/version.h>\n"
+                  "#ifndef REMAP_FILE_DEDUP\n"
+                  "#define REMAP_FILE_DEDUP 0\n"
+                  "#endif\n"
+                  "struct io_comp_batch;\n"
+              )
+              content = header_patch + content
 
-          if "linux/version.h" not in content:
-              content = "#include <linux/version.h>\n" + content
-
-          def wrap_c_function(src, func_name_pattern, ver_major, ver_minor):
-              for m in re.finditer(func_name_pattern, src):
-                  paren_start = src.find("(", m.start())
-                  depth = 0
-                  i = paren_start
-                  while i < len(src):
-                      if src[i] == "(":
-                          depth += 1
-                      elif src[i] == ")":
-                          depth -= 1
-                          if depth == 0:
-                              break
-                      i += 1
-                  if i >= len(src):
-                      continue
-
-                  after_paren = src[i+1:i+160]
-                  semi_pos = after_paren.find(";")
-                  brace_pos = after_paren.find("{")
-                  if brace_pos == -1 or (semi_pos != -1 and semi_pos < brace_pos):
-                      continue
-
-                  line_start = src.rfind("\n", 0, m.start()) + 1
-                  while line_start > 0:
-                      prev_end = line_start - 1
-                      prev_start = src.rfind("\n", 0, prev_end) + 1
-                      prev_line = src[prev_start:prev_end].strip()
-                      if not prev_line or prev_line.endswith((";", "}", "{", ":")) or prev_line.startswith(("#", "//", "/*", "*")):
-                          break
-                      line_start = prev_start
-
-                  brace_start = i + 1 + brace_pos
-                  bdepth = 0
-                  end_idx = brace_start
-                  while end_idx < len(src):
-                      if src[end_idx] == "{":
-                          bdepth += 1
-                      elif src[end_idx] == "}":
-                          bdepth -= 1
-                          if bdepth == 0:
-                              end_idx += 1
-                              break
-                      end_idx += 1
-                  if end_idx < len(src) and src[end_idx] == "\n":
-                      end_idx += 1
-
-                  block = src[line_start:end_idx]
-                  wrapped = (
+              def guard_stmt(match, ver_major, ver_minor):
+                  stmt = match.group(1)
+                  indent = re.match(r'^[ \t]*', stmt).group(0)
+                  if stmt.lstrip().startswith("return "):
+                      return (
+                          f"#if LINUX_VERSION_CODE >= KERNEL_VERSION({ver_major}, {ver_minor}, 0)\n"
+                          f"{stmt}\n"
+                          f"#else\n"
+                          f"{indent}return -EOPNOTSUPP;\n"
+                          f"#endif"
+                      )
+                  return (
                       f"#if LINUX_VERSION_CODE >= KERNEL_VERSION({ver_major}, {ver_minor}, 0)\n"
-                      f"{block}"
-                      f"#endif\n"
+                      f"{stmt}\n"
+                      f"#endif"
                   )
-                  return src[:line_start] + wrapped + src[end_idx:], True
-              return src, False
 
-          content, ok1 = wrap_c_function(content, r'\b[a-zA-Z0-9_]*iopoll\s*\(', 5, 1)
-          content, ok2 = wrap_c_function(content, r'\b[a-zA-Z0-9_]*remap_file_range\s*\(', 4, 20)
+              content, n1 = re.subn(
+                  r'^([ \t]*[^\n;#]*->iopoll\b[^;]*;)',
+                  lambda m: guard_stmt(m, 5, 1),
+                  content,
+                  flags=re.MULTILINE,
+              )
+              content, n2 = re.subn(
+                  r'^([ \t]*[^\n;#]*->remap_file_range\b[^;]*;)',
+                  lambda m: guard_stmt(m, 4, 20),
+                  content,
+                  flags=re.MULTILINE,
+              )
 
-          content, n1 = re.subn(
-              r'^([ \t]*[^\n;#]*->iopoll\b[^;]*;)',
-              r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n\1\n#endif',
-              content,
-              flags=re.MULTILINE,
-          )
-          content, n2 = re.subn(
-              r'^([ \t]*[^\n;#]*->remap_file_range\b[^;]*;)',
-              r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\n\1\n#endif',
-              content,
-              flags=re.MULTILINE,
-          )
+              with open(fw_file, "w") as f:
+                  f.write(content)
+              print(f"Patched file_wrapper.c: iopoll={n1}, remap_file_range={n2}")
+              assert n1 >= 2 and n2 >= 2, "Pola iopoll/remap_file_range di file_wrapper.c kurang lengkap!"
 
-          with open(fw_file, "w") as f:
-              f.write(content)
+          # 3. Fix SECCOMP_ARCH_NATIVE_NR (5.11+) di seccomp_cache.c
+          sc_file = os.path.realpath("drivers/kernelsu/infra/seccomp_cache.c")
+          if os.path.exists(sc_file):
+              with open(sc_file, "r") as f:
+                  content = f.read()
 
-          print(f"Patched file_wrapper.c: func_iopoll={ok1}, func_remap={ok2}, assign_iopoll={n1}, assign_remap={n2}")
-          assert ok1 and ok2 and n1 >= 1 and n2 >= 1, "Sebagian pola di file_wrapper.c gagal di-patch!"
+              seccomp_compat = (
+                  "#include <asm/unistd.h>\n"
+                  "#ifndef SECCOMP_ARCH_NATIVE_NR\n"
+                  "#ifdef NR_syscalls\n"
+                  "#define SECCOMP_ARCH_NATIVE_NR NR_syscalls\n"
+                  "#else\n"
+                  "#define SECCOMP_ARCH_NATIVE_NR __NR_syscalls\n"
+                  "#endif\n"
+                  "#endif\n"
+              )
+              content = seccomp_compat + content
+              with open(sc_file, "w") as f:
+                  f.write(content)
+              print("Patched seccomp_cache.c (SECCOMP_ARCH_NATIVE_NR)")
+
+          # 4. Fix <uapi/linux/mount.h> (5.2+) di su_mount_ns.c
+          ns_file = os.path.realpath("drivers/kernelsu/infra/su_mount_ns.c")
+          if os.path.exists(ns_file):
+              with open(ns_file, "r") as f:
+                  content = f.read()
+
+              mount_compat = (
+                  "#include <linux/version.h>\n"
+                  "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)\n"
+                  "#include <uapi/linux/mount.h>\n"
+                  "#else\n"
+                  "#include <linux/fs.h>\n"
+                  "#include <linux/mount.h>\n"
+                  "#endif"
+              )
+              content, n_inc = re.subn(
+                  r'#include\s*<uapi/linux/mount\.h>',
+                  mount_compat,
+                  content,
+              )
+              with open(ns_file, "w") as f:
+                  f.write(content)
+              print(f"Patched su_mount_ns.c (uapi/linux/mount.h -> {n_inc}x)")
           EOF
 
       - name: Auto-Patch SuSFS (Kernel 4.19)
