@@ -202,6 +202,61 @@ jobs:
               with open(ns_file, "w") as f:
                   f.write(content)
               print(f"Patched su_mount_ns.c (uapi/linux/mount.h -> {n_inc}x)")
+
+          # 5. Fix fsnotify_ops.handle_inode_event (5.9+) di manager/pkg_observer.c
+          pkg_file = os.path.realpath("drivers/kernelsu/manager/pkg_observer.c")
+          if os.path.exists(pkg_file):
+              with open(pkg_file, "r") as f:
+                  content = f.read()
+
+              if "linux/version.h" not in content:
+                  content = "#include <linux/version.h>\n" + content
+              if "linux/string.h" not in content:
+                  content = "#include <linux/string.h>\n" + content
+
+              wrapper_419 = (
+                  "#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)\n"
+                  "static int ksu_handle_event_419(struct fsnotify_group *group,\n"
+                  "\t\t\t\tstruct inode *inode, u32 mask,\n"
+                  "\t\t\t\tconst void *data, int data_type,\n"
+                  "\t\t\t\tconst unsigned char *file_name, u32 cookie,\n"
+                  "\t\t\t\tstruct fsnotify_iter_info *iter_info)\n"
+                  "{\n"
+                  "\tstruct qstr qname;\n"
+                  "\tif (!file_name)\n"
+                  "\t\treturn 0;\n"
+                  "\tmemset(&qname, 0, sizeof(qname));\n"
+                  "\tqname.name = file_name;\n"
+                  "\tqname.len = strlen((const char *)file_name);\n"
+                  "\treturn ksu_handle_inode_event(NULL, mask, inode, NULL, &qname, cookie);\n"
+                  "}\n"
+                  "#endif\n\n"
+              )
+
+              content, n_ops = re.subn(
+                  r'^([ \t]*(?:static[ \t]+)?const[ \t]+struct[ \t]+fsnotify_ops\b)',
+                  lambda m: wrapper_419 + m.group(1),
+                  content,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+              content, n_field = re.subn(
+                  r'^([ \t]*)\.handle_inode_event\s*=\s*ksu_handle_inode_event\s*,',
+                  lambda m: (
+                      "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)\n"
+                      f"{m.group(1)}.handle_inode_event = ksu_handle_inode_event,\n"
+                      "#else\n"
+                      f"{m.group(1)}.handle_event = ksu_handle_event_419,\n"
+                      "#endif"
+                  ),
+                  content,
+                  flags=re.MULTILINE,
+              )
+
+              with open(pkg_file, "w") as f:
+                  f.write(content)
+              print(f"Patched pkg_observer.c: ops={n_ops}, field={n_field}")
+              assert n_ops == 1 and n_field == 1, "Gagal menambal pkg_observer.c!"
           EOF
 
       - name: Auto-Patch SuSFS (Kernel 4.19)
@@ -367,7 +422,7 @@ jobs:
 
           echo "=== Generate SELinux Headers (flask.h) & Verifikasi SukiSU-Nova ==="
           make -j$(nproc --all) $MAKE_ARGS security/selinux/
-          make -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error" drivers/kernelsu/
+          make -k -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error" drivers/kernelsu/
 
           echo "=== Mulai Kompilasi Kernel Penuh ==="
           set -o pipefail
