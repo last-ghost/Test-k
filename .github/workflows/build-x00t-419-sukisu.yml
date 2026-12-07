@@ -108,16 +108,83 @@ jobs:
             exit 1
           fi
 
+      - name: Fix SuSFS Rejects (fs/namespace.c)
+        if: ${{ github.event.inputs.enable_susfs == 'true' }}
+        working-directory: kernel
+        run: |
+          if [ -f "fs/namespace.c.rej" ]; then
+            python3 - <<'EOF'
+          with open("fs/namespace.c", "r") as f:
+              content = f.read()
+
+          # Fix Hunk #7 (vfs_kern_mount)
+          old_hunk7 = "\tmnt = alloc_vfsmnt(name);"
+          new_hunk7 = """#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          \tif (unlikely(susfs_is_current_ksu_domain())) {
+          \t\tmnt = alloc_vfsmnt(name, true, 0);
+          \t\tgoto bypass_orig_flow;
+          \t}
+          \tmnt = alloc_vfsmnt(name, false, 0);
+          bypass_orig_flow:
+          #else
+          \tmnt = alloc_vfsmnt(name);
+          #endif"""
+
+          # Fix Hunk #9 (clone_mnt)
+          old_hunk9 = "\tmnt = alloc_vfsmnt(old->mnt_devname);"
+          new_hunk9 = """#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          \tbool is_current_ksu_domain = susfs_is_current_ksu_domain();
+          \tbool is_current_zygote_domain = susfs_is_current_zygote_domain();
+
+          \tif (unlikely(is_current_ksu_domain)) {
+          \t\tif (!(flag & CL_COPY_MNT_NS)) {
+          \t\t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);
+          \t\t\tgoto bypass_orig_flow;
+          \t\t}
+          \t\tmnt = alloc_vfsmnt(old->mnt_devname, true, old->mnt_id);
+          \t\tif (mnt) {
+          \t\t\tmnt->mnt.susfs_mnt_id_backup = DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE;
+          \t\t}
+          \t\tgoto bypass_orig_flow;
+          \t}
+          \tif (likely(is_current_zygote_domain) && (old->mnt_id >= DEFAULT_SUS_MNT_ID)) {
+          \t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);
+          \t\tgoto bypass_orig_flow;
+          \t}
+          \tif ((flag & CL_COPY_MNT_NS) && (old->mnt_id >= DEFAULT_SUS_MNT_ID)) {
+          \t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);
+          \t\tgoto bypass_orig_flow;
+          \t}
+          \tmnt = alloc_vfsmnt(old->mnt_devname, false, 0);
+          bypass_orig_flow:
+          #else
+          \tmnt = alloc_vfsmnt(old->mnt_devname);
+          #endif"""
+
+          assert old_hunk7 in content, "Target Hunk #7 tidak ditemukan di fs/namespace.c!"
+          assert old_hunk9 in content, "Target Hunk #9 tidak ditemukan di fs/namespace.c!"
+
+          content = content.replace(old_hunk7, new_hunk7, 1)
+          content = content.replace(old_hunk9, new_hunk9, 1)
+
+          with open("fs/namespace.c", "w") as f:
+              f.write(content)
+
+          print("Berhasil menambal Hunk #7 dan Hunk #9 di fs/namespace.c!")
+          EOF
+            rm -f fs/namespace.c.rej
+          fi
+
           REJ_FILES=$(find . -name "*.rej")
           if [ -n "$REJ_FILES" ]; then
-            echo "::warning::Terdapat file .rej yang gagal di-patch otomatis:"
+            echo "::warning::Masih ada file .rej tersisa:"
             echo "$REJ_FILES"
             for f in $REJ_FILES; do
               echo "=== $f ==="
               cat "$f"
             done
           else
-            echo "Patch SuSFS 4.19 berhasil diterapkan bersih tanpa .rej!"
+            echo "Semua patch SuSFS bersih tanpa .rej!"
           fi
 
       - name: Configure Defconfig (SukiSU-Nova + SuSFS + KPM)
@@ -177,7 +244,12 @@ jobs:
             make $MAKE_ARGS "${{ github.event.inputs.defconfig }}"
           fi
 
-          make -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error"
+          set -o pipefail
+          make -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error" 2>&1 | tee build.log || {
+            echo "=== RINGKASAN ERROR ==="
+            grep -iE "error:|fatal error:|undefined reference" build.log | tail -n 30
+            exit 1
+          }
 
       - name: Package with AnyKernel3
         run: |
