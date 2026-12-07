@@ -1,4 +1,4 @@
-name: Build Kernel 4.19 X00T (SukiSU-Nova)
+name: Build Kernel 4.19 X00T (SukiSU-Nova + SuSFS)
 
 on:
   workflow_dispatch:
@@ -11,136 +11,20 @@ on:
         description: 'Branch Kernel'
         required: true
         default: 'lineage-23.2'
+      base_defconfig:
+        description: 'Base Defconfig (kosongkan jika defconfig utama sudah standalone)'
+        required: false
+        default: 'vendor/sdm660-perf_defconfig'
       defconfig:
-        description: 'Path Defconfig relatif dari arch/arm64/configs/ (misal: asus/X00TD_defconfig atau vendor/X00TD_defconfig)'
+        description: 'Defconfig X00T relatif dari arch/arm64/configs/'
         required: true
-        default: 'asus/X00TD_defconfig'
+        default: 'vendor/asus/X00TD_defconfig'
       sukisu_branch:
-        description: 'Branch SukiSU-Nova'
+        description: 'Branch SukiSU-Nova (misal: main atau susfs-main)'
         required: true
         default: 'main'
-      enable_kpm:
-        description: 'Aktifkan dukungan KPM (CONFIG_KPM=y)'
-        type: boolean
-        default: true
-
-jobs:
-  build:
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Maximize Build Space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h
-
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            bc bison build-essential ccache cpio curl flex git \
-            libelf-dev libssl-dev lld llvm python3 python-is-python3 \
-            unzip wget zip xz-utils
-
-      - name: Clone Kernel Source
-        run: |
-          git clone --depth=1 --recursive -b "${{ github.event.inputs.kernel_branch }}" "${{ github.event.inputs.kernel_repo }}" kernel
-
-      - name: Verify Defconfig
-        working-directory: kernel
-        run: |
-          if [ ! -f "arch/arm64/configs/${{ github.event.inputs.defconfig }}" ]; then
-            echo "Defconfig '${{ github.event.inputs.defconfig }}' tidak ditemukan!"
-            echo "Daftar defconfig X00T yang tersedia di repo ini:"
-            find arch/arm64/configs -iname "*X00T*" -o -iname "*sdm660*"
-            exit 1
-          fi
-
-      - name: Clone Toolchain (ZyC Clang)
-        run: |
-          mkdir -p clang
-          cd clang
-          wget -q https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20261022-release/Clang-14.0.6-20261022.tar.gz -O clang.tar.gz
-          tar -xf clang.tar.gz
-          rm -f clang.tar.gz
-
-      - name: Integrate SukiSU-Nova
-        working-directory: kernel
-        run: |
-          # Hapus KernelSU bawaan jika source kernel sudah memilikinya agar tidak bentrok
-          if [ -d "KernelSU" ] || [ -L "drivers/kernelsu" ]; then
-            rm -rf KernelSU drivers/kernelsu
-          fi
-          curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s "${{ github.event.inputs.sukisu_branch }}"
-
-      - name: Configure Defconfig for SukiSU-Nova (4.19 Non-GKI)
-        working-directory: kernel
-        run: |
-          DEFCONFIG_PATH="arch/arm64/configs/${{ github.event.inputs.defconfig }}"
-
-          sed -i '/CONFIG_KSU/d' "$DEFCONFIG_PATH"
-          sed -i '/CONFIG_KPM/d' "$DEFCONFIG_PATH"
-
-          cat <<EOF >> "$DEFCONFIG_PATH"
-          CONFIG_KSU=y
-          CONFIG_KPROBES=y
-          CONFIG_HAVE_KPROBES=y
-          CONFIG_KPROBE_EVENTS=y
-          CONFIG_KALLSYMS=y
-          CONFIG_KALLSYMS_ALL=y
-          CONFIG_OVERLAY_FS=y
-          EOF
-
-          if [ "${{ github.event.inputs.enable_kpm }}" = "true" ]; then
-            echo "CONFIG_KPM=y" >> "$DEFCONFIG_PATH"
-          fi
-
-      - name: Build Kernel 4.19
-        working-directory: kernel
-        run: |
-          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-          export ARCH=arm64
-          export SUBARCH=arm64
-          export KBUILD_BUILD_USER="Faris"
-          export KBUILD_BUILD_HOST="GitHub-Actions"
-
-          MAKE_ARGS="O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
-
-          make $MAKE_ARGS "${{ github.event.inputs.defconfig }}"
-          make -j$(nproc --all) $MAKE_ARGS
-
-      - name: Package with AnyKernel3
-        run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
-
-          # Konfigurasi AnyKernel3 untuk X00T / X00TD
-          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
-          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/g' AnyKernel3/anykernel.sh
-          sed -i 's/is_slot_device=0;/is_slot_device=auto;/g' AnyKernel3/anykernel.sh
-
-          BOOT_OUT="kernel/out/arch/arm64/boot"
-
-          if [ -f "$BOOT_OUT/Image.gz-dtb" ]; then
-            cp "$BOOT_OUT/Image.gz-dtb" AnyKernel3/
-          elif [ -f "$BOOT_OUT/Image.gz" ]; then
-            cp "$BOOT_OUT/Image.gz" AnyKernel3/
-          elif [ -f "$BOOT_OUT/Image" ]; then
-            cp "$BOOT_OUT/Image" AnyKernel3/
-          else
-            echo "Kernel image tidak ditemukan di $BOOT_OUT"
-            exit 1
-          fi
-
-          # Salin dtb / dtbo jika dihasilkan oleh tree 4.19
-          [ -f "$BOOT_OUT/dtb.img" ] && cp "$BOOT_OUT/dtb.img" AnyKernel3/
-          [ -f "$BOOT_OUT/dtbo.img" ] && cp "$BOOT_OUT/dtbo.img" AnyKernel3/
-
-          cd AnyKernel3
-          ZIP_NAME="Kernel-4.19-X00T-SukiSU-Nova-$(date +%Y%m%d-%H%M).zip"
-          zip -r9 "../$ZIP_NAME" * -x .git README.md *placeholder
-          echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.ZIP_NAME }}
-          path: ${{ env.ZIP_NAME }}
+      susfs_branch:
+        description: 'Branch susfs4ksu'
+        required: true
+        default: 'kernel-4.19'
+      enable_
