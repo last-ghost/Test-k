@@ -1,0 +1,121 @@
+name: Build Kernel 4.4 X00T (SukiSU-Nova)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'URL Repo Kernel 4.4 X00T'
+        required: true
+        default: 'https://github.com/Tiktodz/android_kernel_asus_sdm636'
+      kernel_branch:
+        description: 'Branch Kernel'
+        required: true
+        default: 'tzy'
+      defconfig:
+        description: 'Nama Defconfig (cek di arch/arm64/configs/)'
+        required: true
+        default: 'X00TD_defconfig'
+      sukisu_branch:
+        description: 'Branch SukiSU-Nova (main / nongki)'
+        required: true
+        default: 'main'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Maximize Build Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache cpio curl flex git \
+            libelf-dev libssl-dev lld llvm python3 python-is-python3 \
+            unzip wget zip xz-utils
+
+      - name: Clone Kernel Source
+        run: |
+          git clone --depth=1 -b "${{ github.event.inputs.kernel_branch }}" "${{ github.event.inputs.kernel_repo }}" kernel
+
+      - name: Clone Toolchain (ZyC Clang)
+        run: |
+          mkdir -p clang
+          cd clang
+          wget -q https://github.com/ZyCromerZ/Clang/releases/download/18.0.0-20231018-release/Clang-18.0.0-20231018.tar.gz -O clang.tar.gz
+          tar -xf clang.tar.gz
+          rm -f clang.tar.gz
+
+      - name: Integrate SukiSU-Nova
+        working-directory: kernel
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s "${{ github.event.inputs.sukisu_branch }}"
+
+      - name: Configure Defconfig for SukiSU-Nova (Non-GKI 4.4)
+        working-directory: kernel
+        run: |
+          DEFCONFIG_PATH="arch/arm64/configs/${{ github.event.inputs.defconfig }}"
+          
+          # Hapus konflik jika sudah ada
+          sed -i '/CONFIG_KSU/d' "$DEFCONFIG_PATH"
+          
+          # Tambahkan konfigurasi wajib SukiSU-Nova untuk Non-GKI
+          cat <<EOF >> "$DEFCONFIG_PATH"
+          CONFIG_KSU=y
+          CONFIG_KPROBES=y
+          CONFIG_HAVE_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_OVERLAY_FS=y
+          EOF
+
+      - name: Build Kernel
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER="Faris"
+          export KBUILD_BUILD_HOST="GitHub-Actions"
+
+          make O=out ARCH=arm64 "${{ github.event.inputs.defconfig }}"
+          
+          make -j$(nproc --all) O=out \
+            ARCH=arm64 \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            Image.gz-dtb
+
+      - name: Package with AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          
+          # Konfigurasi AnyKernel3 untuk X00T / X00TD
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
+          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/g' AnyKernel3/anykernel.sh
+          sed -i 's/is_slot_device=0;/is_slot_device=auto;/g' AnyKernel3/anykernel.sh
+          
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+          
+          cd AnyKernel3
+          ZIP_NAME="Kernel-4.4-X00T-SukiSU-Nova-$(date +%Y%m%d-%H%M).zip"
+          zip -r9 "../$ZIP_NAME" * -x .git README.md *placeholder
+          echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}
