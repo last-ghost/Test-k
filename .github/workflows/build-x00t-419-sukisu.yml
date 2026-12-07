@@ -114,11 +114,13 @@ jobs:
         run: |
           if [ -f "fs/namespace.c.rej" ]; then
             python3 - <<'EOF'
+          import re, sys
+
           with open("fs/namespace.c", "r") as f:
               content = f.read()
 
-          # Fix Hunk #7 (vfs_kern_mount)
-          old_hunk7 = "\tmnt = alloc_vfsmnt(name);"
+          # Cek Hunk #7 (vfs_kern_mount)
+          pat7 = re.compile(r'^([ \t]*)mnt\s*=\s*alloc_vfsmnt\s*\(\s*name\s*\)\s*;', re.MULTILINE)
           new_hunk7 = """#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
           \tif (unlikely(susfs_is_current_ksu_domain())) {
           \t\tmnt = alloc_vfsmnt(name, true, 0);
@@ -130,8 +132,8 @@ jobs:
           \tmnt = alloc_vfsmnt(name);
           #endif"""
 
-          # Fix Hunk #9 (clone_mnt)
-          old_hunk9 = "\tmnt = alloc_vfsmnt(old->mnt_devname);"
+          # Cek Hunk #9 (clone_mnt)
+          pat9 = re.compile(r'^([ \t]*)mnt\s*=\s*alloc_vfsmnt\s*\(\s*old->mnt_devname\s*\)\s*;', re.MULTILINE)
           new_hunk9 = """#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
           \tbool is_current_ksu_domain = susfs_is_current_ksu_domain();
           \tbool is_current_zygote_domain = susfs_is_current_zygote_domain();
@@ -161,11 +163,18 @@ jobs:
           \tmnt = alloc_vfsmnt(old->mnt_devname);
           #endif"""
 
-          assert old_hunk7 in content, "Target Hunk #7 tidak ditemukan di fs/namespace.c!"
-          assert old_hunk9 in content, "Target Hunk #9 tidak ditemukan di fs/namespace.c!"
+          c7 = len(pat7.findall(content))
+          c9 = len(pat9.findall(content))
 
-          content = content.replace(old_hunk7, new_hunk7, 1)
-          content = content.replace(old_hunk9, new_hunk9, 1)
+          if c7 == 0 or c9 == 0:
+              print(f"Target tidak cocok (Hunk7={c7}, Hunk9={c9}). Isi alloc_vfsmnt di fs/namespace.c:")
+              for i, line in enumerate(content.splitlines(), 1):
+                  if "alloc_vfsmnt" in line:
+                      print(f"Line {i}: {line}")
+              sys.exit(1)
+
+          content = pat7.sub(new_hunk7, content, count=1)
+          content = pat9.sub(new_hunk9, content, count=1)
 
           with open("fs/namespace.c", "w") as f:
               f.write(content)
