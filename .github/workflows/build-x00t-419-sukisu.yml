@@ -89,6 +89,14 @@ jobs:
           fi
           curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s "${{ github.event.inputs.sukisu_branch }}"
 
+      - name: Fix MODULE_IMPORT_NS for Kernel 4.19
+        working-directory: kernel
+        run: |
+          if [ -f "drivers/kernelsu/core/init.c" ]; then
+            sed -i --follow-symlinks 's/^MODULE_IMPORT_NS(/\/\/ MODULE_IMPORT_NS(/g' drivers/kernelsu/core/init.c
+            grep -n "MODULE_IMPORT_NS" drivers/kernelsu/core/init.c || true
+          fi
+
       - name: Auto-Patch SuSFS (Kernel 4.19)
         if: ${{ github.event.inputs.enable_susfs == 'true' }}
         run: |
