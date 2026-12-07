@@ -1,24 +1,36 @@
-name: Build Kernel 4.4 X00T (SukiSU-Nova)
+name: Build Kernel 4.19 X00T (KernelSU-Next + SuSFS)
 
 on:
   workflow_dispatch:
     inputs:
       kernel_repo:
-        description: 'URL Repo Kernel 4.4 X00T'
+        description: 'URL Repo Kernel 4.19 X00T (sdm660-4.19)'
         required: true
-        default: 'https://github.com/Tiktodz/android_kernel_asus_sdm636'
+        default: 'https://github.com/SonicBSV/android_kernel_asus_sdm660-4.19'
       kernel_branch:
         description: 'Branch Kernel'
         required: true
-        default: 'tzy'
+        default: 'lineage-23.2'
+      base_defconfig:
+        description: 'Base Defconfig (kosongkan jika defconfig utama sudah standalone)'
+        required: false
+        default: 'vendor/sdm660-perf_defconfig'
       defconfig:
-        description: 'Nama Defconfig (cek di arch/arm64/configs/)'
+        description: 'Defconfig X00T relatif dari arch/arm64/configs/'
         required: true
-        default: 'X00TD_defconfig'
-      sukisu_branch:
-        description: 'Branch SukiSU-Nova (main / nongki)'
+        default: 'vendor/asus/X00TD_defconfig'
+      ksun_branch:
+        description: 'Branch KernelSU-Next (next-susfs untuk SuSFS, next tanpa SuSFS)'
         required: true
-        default: 'main'
+        default: 'next-susfs'
+      susfs_branch:
+        description: 'Branch susfs4ksu'
+        required: true
+        default: 'kernel-4.19'
+      enable_susfs:
+        description: 'Aktifkan Auto-Patch SuSFS 4.19'
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -34,35 +46,154 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             bc bison build-essential ccache cpio curl flex git \
-            libelf-dev libssl-dev lld llvm python3 python-is-python3 \
+            libelf-dev libssl-dev lld llvm patch python3 python-is-python3 \
             unzip wget zip xz-utils
 
       - name: Clone Kernel Source
         run: |
-          git clone --depth=1 -b "${{ github.event.inputs.kernel_branch }}" "${{ github.event.inputs.kernel_repo }}" kernel
+          git clone --depth=1 --recursive -b "${{ github.event.inputs.kernel_branch }}" "${{ github.event.inputs.kernel_repo }}" kernel
 
-      - name: Clone Toolchain (ZyC Clang)
+      - name: Verify Defconfig
+        working-directory: kernel
+        run: |
+          if [ ! -f "arch/arm64/configs/${{ github.event.inputs.defconfig }}" ]; then
+            echo "Defconfig '${{ github.event.inputs.defconfig }}' tidak ditemukan!"
+            find arch/arm64/configs -iname "*X00T*" -o -iname "*sdm660*"
+            exit 1
+          fi
+          if [ -n "${{ github.event.inputs.base_defconfig }}" ] && [ ! -f "arch/arm64/configs/${{ github.event.inputs.base_defconfig }}" ]; then
+            echo "Base defconfig '${{ github.event.inputs.base_defconfig }}' tidak ditemukan!"
+            exit 1
+          fi
+
+      - name: Clone Toolchain (ZyC Clang Latest)
         run: |
           mkdir -p clang
           cd clang
-          wget -q https://github.com/ZyCromerZ/Clang/releases/download/18.0.0-20231018-release/Clang-18.0.0-20231018.tar.gz -O clang.tar.gz
+          CLANG_URL=$(curl -s https://api.github.com/repos/ZyCromerZ/Clang/releases/latest | grep -oP '"browser_download_url":\s*"\K[^"]+\.tar\.gz' | head -n 1)
+          echo "Downloading: $CLANG_URL"
+          wget -q "$CLANG_URL" -O clang.tar.gz
           tar -xf clang.tar.gz
           rm -f clang.tar.gz
+          ./bin/clang --version
 
-      - name: Integrate SukiSU-Nova
+      - name: Integrate KernelSU-Next
         working-directory: kernel
         run: |
-          curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s "${{ github.event.inputs.sukisu_branch }}"
+          rm -rf KernelSU KernelSU-Next drivers/kernelsu
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "${{ github.event.inputs.ksun_branch }}"
 
-      - name: Configure Defconfig for SukiSU-Nova (Non-GKI 4.4)
+      - name: Auto-Patch SuSFS (Kernel 4.19)
+        if: ${{ github.event.inputs.enable_susfs == 'true' }}
+        run: |
+          git clone --depth=1 -b "${{ github.event.inputs.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+
+          cp -v susfs4ksu/kernel_patches/fs/* kernel/fs/
+          cp -v susfs4ksu/kernel_patches/include/linux/* kernel/include/linux/
+
+          cd kernel
+          PATCH_FILE="../susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch"
+          if [ -f "$PATCH_FILE" ]; then
+            echo "Applying $PATCH_FILE ..."
+            patch -p1 --fuzz=3 < "$PATCH_FILE" || true
+          else
+            echo "File patch 4.19 tidak ditemukan! Daftar patch tersedia:"
+            ls -la ../susfs4ksu/kernel_patches/
+            exit 1
+          fi
+
+      - name: Fix SuSFS Rejects (fs/namespace.c)
+        if: ${{ github.event.inputs.enable_susfs == 'true' }}
+        working-directory: kernel
+        run: |
+          if [ -f "fs/namespace.c.rej" ]; then
+            python3 - <<'EOF'
+          import re, sys
+
+          with open("fs/namespace.c", "r") as f:
+              content = f.read()
+
+          # Fix Hunk #7 (cocok untuk argumen 'name' maupun 'fc->source ?: "none"')
+          pat7 = re.compile(r'^([ \t]*)mnt\s*=\s*alloc_vfsmnt\s*\(([^)]+)\)\s*;', re.MULTILINE)
+
+          def repl_hunk7(m):
+              arg = m.group(2).strip()
+              if "old->mnt_devname" in arg:
+                  return m.group(0)
+              return f"""#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          \tif (unlikely(susfs_is_current_ksu_domain())) {{
+          \t\tmnt = alloc_vfsmnt({arg}, true, 0);
+          \t\tgoto bypass_orig_flow;
+          \t}}
+          \tmnt = alloc_vfsmnt({arg}, false, 0);
+          bypass_orig_flow:
+          #else
+          \tmnt = alloc_vfsmnt({arg});
+          #endif"""
+
+          # Fix Hunk #9 (clone_mnt)
+          pat9 = re.compile(r'^([ \t]*)mnt\s*=\s*alloc_vfsmnt\s*\(\s*old->mnt_devname\s*\)\s*;', re.MULTILINE)
+          new_hunk9 = """#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          \tbool is_current_ksu_domain = susfs_is_current_ksu_domain();
+          \tbool is_current_zygote_domain = susfs_is_current_zygote_domain();
+
+          \tif (unlikely(is_current_ksu_domain)) {
+          \t\tif (!(flag & CL_COPY_MNT_NS)) {
+          \t\t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);
+          \t\t\tgoto bypass_orig_flow;
+          \t\t}
+          \t\tmnt = alloc_vfsmnt(old->mnt_devname, true, old->mnt_id);
+          \t\tif (mnt) {
+          \t\t\tmnt->mnt.susfs_mnt_id_backup = DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE;
+          \t\t}
+          \t\tgoto bypass_orig_flow;
+          \t}
+          \tif (likely(is_current_zygote_domain) && (old->mnt_id >= DEFAULT_SUS_MNT_ID)) {
+          \t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);
+          \t\tgoto bypass_orig_flow;
+          \t}
+          \tif ((flag & CL_COPY_MNT_NS) && (old->mnt_id >= DEFAULT_SUS_MNT_ID)) {
+          \t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);
+          \t\tgoto bypass_orig_flow;
+          \t}
+          \tmnt = alloc_vfsmnt(old->mnt_devname, false, 0);
+          bypass_orig_flow:
+          #else
+          \tmnt = alloc_vfsmnt(old->mnt_devname);
+          #endif"""
+
+          content_new = pat7.sub(repl_hunk7, content, count=1)
+          assert content_new != content, "Hunk #7 gagal diterapkan!"
+          content = content_new
+
+          content_new = pat9.sub(new_hunk9, content, count=1)
+          assert content_new != content, "Hunk #9 gagal diterapkan!"
+          content = content_new
+
+          with open("fs/namespace.c", "w") as f:
+              f.write(content)
+
+          print("Berhasil menambal Hunk #7 (fc->source) dan Hunk #9 di fs/namespace.c!")
+          EOF
+            rm -f fs/namespace.c.rej
+          fi
+
+          REJ_FILES=$(find . -name "*.rej")
+          if [ -n "$REJ_FILES" ]; then
+            echo "::warning::Masih ada file .rej tersisa:"
+            echo "$REJ_FILES"
+            exit 1
+          else
+            echo "Semua patch SuSFS bersih tanpa .rej!"
+          fi
+
+      - name: Configure Defconfig (KernelSU-Next + SuSFS)
         working-directory: kernel
         run: |
           DEFCONFIG_PATH="arch/arm64/configs/${{ github.event.inputs.defconfig }}"
-          
-          # Hapus konflik jika sudah ada
+
           sed -i '/CONFIG_KSU/d' "$DEFCONFIG_PATH"
-          
-          # Tambahkan konfigurasi wajib SukiSU-Nova untuk Non-GKI
+
           cat <<EOF >> "$DEFCONFIG_PATH"
           CONFIG_KSU=y
           CONFIG_KPROBES=y
@@ -73,7 +204,25 @@ jobs:
           CONFIG_OVERLAY_FS=y
           EOF
 
-      - name: Build Kernel
+          if [ "${{ github.event.inputs.enable_susfs }}" = "true" ]; then
+            cat <<EOF >> "$DEFCONFIG_PATH"
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          EOF
+          fi
+
+      - name: Build Kernel 4.19
         working-directory: kernel
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
@@ -82,35 +231,52 @@ jobs:
           export KBUILD_BUILD_USER="Faris"
           export KBUILD_BUILD_HOST="GitHub-Actions"
 
-          make O=out ARCH=arm64 "${{ github.event.inputs.defconfig }}"
-          
-          make -j$(nproc --all) O=out \
-            ARCH=arm64 \
-            CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            LD=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
-            Image.gz-dtb
+          MAKE_ARGS="O=out ARCH=arm64 CC=clang LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+
+          if [ -n "${{ github.event.inputs.base_defconfig }}" ]; then
+            make $MAKE_ARGS "${{ github.event.inputs.base_defconfig }}" "${{ github.event.inputs.defconfig }}"
+          else
+            make $MAKE_ARGS "${{ github.event.inputs.defconfig }}"
+          fi
+
+          echo "=== Generate SELinux Headers (flask.h) & Verifikasi KernelSU-Next ==="
+          make -j$(nproc --all) $MAKE_ARGS security/selinux/
+          make -k -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error" drivers/kernelsu/
+
+          echo "=== Mulai Kompilasi Kernel Penuh ==="
+          set -o pipefail
+          make -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error" 2>&1 | tee build.log || {
+            echo "=== RINGKASAN ERROR ==="
+            grep -iE "error:|fatal error:|undefined reference" build.log | tail -n 30
+            exit 1
+          }
 
       - name: Package with AnyKernel3
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
-          
-          # Konfigurasi AnyKernel3 untuk X00T / X00TD
+
           sed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
           sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/g' AnyKernel3/anykernel.sh
           sed -i 's/is_slot_device=0;/is_slot_device=auto;/g' AnyKernel3/anykernel.sh
-          
-          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
-          
+
+          BOOT_OUT="kernel/out/arch/arm64/boot"
+
+          if [ -f "$BOOT_OUT/Image.gz-dtb" ]; then
+            cp "$BOOT_OUT/Image.gz-dtb" AnyKernel3/
+          elif [ -f "$BOOT_OUT/Image.gz" ]; then
+            cp "$BOOT_OUT/Image.gz" AnyKernel3/
+          elif [ -f "$BOOT_OUT/Image" ]; then
+            cp "$BOOT_OUT/Image" AnyKernel3/
+          else
+            echo "Kernel image tidak ditemukan di $BOOT_OUT"
+            exit 1
+          fi
+
+          [ -f "$BOOT_OUT/dtb.img" ] && cp "$BOOT_OUT/dtb.img" AnyKernel3/
+          [ -f "$BOOT_OUT/dtbo.img" ] && cp "$BOOT_OUT/dtbo.img" AnyKernel3/
+
           cd AnyKernel3
-          ZIP_NAME="Kernel-4.4-X00T-SukiSU-Nova-$(date +%Y%m%d-%H%M).zip"
+          ZIP_NAME="Kernel-4.19-X00T-KSUN-SuSFS-$(date +%Y%m%d-%H%M).zip"
           zip -r9 "../$ZIP_NAME" * -x .git README.md *placeholder
           echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
 
