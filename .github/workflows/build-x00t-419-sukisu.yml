@@ -95,76 +95,105 @@ jobs:
           python3 - <<'EOF'
           import os, re
 
-          # 1. Fix MODULE_IMPORT_NS di drivers/kernelsu/core/init.c
-          init_file = "drivers/kernelsu/core/init.c"
-          if os.path.exists(init_file):
-              with open(init_file, "r") as f:
-                  content = f.read()
-              content = re.sub(r'^MODULE_IMPORT_NS\(', '// MODULE_IMPORT_NS(', content, flags=re.MULTILINE)
-              with open(init_file, "w") as f:
-                  f.write(content)
-              print("Patched init.c (MODULE_IMPORT_NS)")
+          # 1. Komentari MODULE_IMPORT_NS di seluruh file .c drivers/kernelsu
+          for root, _, files in os.walk("drivers/kernelsu", followlinks=True):
+              for fname in files:
+                  if fname.endswith(".c"):
+                      fpath = os.path.realpath(os.path.join(root, fname))
+                      with open(fpath, "r") as f:
+                          src = f.read()
+                      new_src, cnt = re.subn(r'^MODULE_IMPORT_NS\(', '// MODULE_IMPORT_NS(', src, flags=re.MULTILINE)
+                      if cnt:
+                          with open(fpath, "w") as f:
+                              f.write(new_src)
+                          print(f"Patched MODULE_IMPORT_NS ({cnt}x) in {fname}")
 
           # 2. Fix iopoll (5.1+) & remap_file_range (4.20+) di drivers/kernelsu/infra/file_wrapper.c
-          fw_file = "drivers/kernelsu/infra/file_wrapper.c"
-          if os.path.exists(fw_file):
-              with open(fw_file, "r") as f:
-                  content = f.read()
+          fw_file = os.path.realpath("drivers/kernelsu/infra/file_wrapper.c")
+          assert os.path.exists(fw_file), "file_wrapper.c tidak ditemukan!"
 
-              if "linux/version.h" not in content:
-                  content = "#include <linux/version.h>\n" + content
+          with open(fw_file, "r") as f:
+              content = f.read()
 
-              def wrap_func_by_name(src, func_regex, ver_major, ver_minor):
-                  m = re.search(func_regex, src, re.MULTILINE)
-                  if not m:
-                      return src, False
-                  brace_start = src.find("{", m.end())
-                  if brace_start == -1:
-                      return src, False
+          if "linux/version.h" not in content:
+              content = "#include <linux/version.h>\n" + content
+
+          def wrap_c_function(src, func_name_pattern, ver_major, ver_minor):
+              for m in re.finditer(func_name_pattern, src):
+                  paren_start = src.find("(", m.start())
                   depth = 0
+                  i = paren_start
+                  while i < len(src):
+                      if src[i] == "(":
+                          depth += 1
+                      elif src[i] == ")":
+                          depth -= 1
+                          if depth == 0:
+                              break
+                      i += 1
+                  if i >= len(src):
+                      continue
+
+                  after_paren = src[i+1:i+160]
+                  semi_pos = after_paren.find(";")
+                  brace_pos = after_paren.find("{")
+                  if brace_pos == -1 or (semi_pos != -1 and semi_pos < brace_pos):
+                      continue
+
+                  line_start = src.rfind("\n", 0, m.start()) + 1
+                  while line_start > 0:
+                      prev_end = line_start - 1
+                      prev_start = src.rfind("\n", 0, prev_end) + 1
+                      prev_line = src[prev_start:prev_end].strip()
+                      if not prev_line or prev_line.endswith((";", "}", "{", ":")) or prev_line.startswith(("#", "//", "/*", "*")):
+                          break
+                      line_start = prev_start
+
+                  brace_start = i + 1 + brace_pos
+                  bdepth = 0
                   end_idx = brace_start
                   while end_idx < len(src):
                       if src[end_idx] == "{":
-                          depth += 1
+                          bdepth += 1
                       elif src[end_idx] == "}":
-                          depth -= 1
-                          if depth == 0:
+                          bdepth -= 1
+                          if bdepth == 0:
                               end_idx += 1
                               break
                       end_idx += 1
                   if end_idx < len(src) and src[end_idx] == "\n":
                       end_idx += 1
-                  block = src[m.start():end_idx]
+
+                  block = src[line_start:end_idx]
                   wrapped = (
                       f"#if LINUX_VERSION_CODE >= KERNEL_VERSION({ver_major}, {ver_minor}, 0)\n"
                       f"{block}"
                       f"#endif\n"
                   )
-                  return src[:m.start()] + wrapped + src[end_idx:], True
+                  return src[:line_start] + wrapped + src[end_idx:], True
+              return src, False
 
-              content, ok1 = wrap_func_by_name(
-                  content, r'^static\b[^\n;]*\biopoll\s*\(', 5, 1
-              )
-              content, ok2 = wrap_func_by_name(
-                  content, r'^static\b[^\n;]*\bremap_file_range\s*\(', 4, 20
-              )
+          content, ok1 = wrap_c_function(content, r'\b[a-zA-Z0-9_]*iopoll\s*\(', 5, 1)
+          content, ok2 = wrap_c_function(content, r'\b[a-zA-Z0-9_]*remap_file_range\s*\(', 4, 20)
 
-              content, n1 = re.subn(
-                  r'^([ \t]*if\s*\([^;\n]*->iopoll\b[^\n]*;)',
-                  r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n\1\n#endif',
-                  content,
-                  flags=re.MULTILINE,
-              )
-              content, n2 = re.subn(
-                  r'^([ \t]*if\s*\([^;\n]*->remap_file_range\b[^\n]*;)',
-                  r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\n\1\n#endif',
-                  content,
-                  flags=re.MULTILINE,
-              )
+          content, n1 = re.subn(
+              r'^([ \t]*[^\n;#]*->iopoll\b[^;]*;)',
+              r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n\1\n#endif',
+              content,
+              flags=re.MULTILINE,
+          )
+          content, n2 = re.subn(
+              r'^([ \t]*[^\n;#]*->remap_file_range\b[^;]*;)',
+              r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\n\1\n#endif',
+              content,
+              flags=re.MULTILINE,
+          )
 
-              with open(fw_file, "w") as f:
-                  f.write(content)
-              print(f"Patched file_wrapper.c: func_iopoll={ok1}, func_remap={ok2}, assign_iopoll={n1}, assign_remap={n2}")
+          with open(fw_file, "w") as f:
+              f.write(content)
+
+          print(f"Patched file_wrapper.c: func_iopoll={ok1}, func_remap={ok2}, assign_iopoll={n1}, assign_remap={n2}")
+          assert ok1 and ok2 and n1 >= 1 and n2 >= 1, "Sebagian pola di file_wrapper.c gagal di-patch!"
           EOF
 
       - name: Auto-Patch SuSFS (Kernel 4.19)
@@ -328,6 +357,10 @@ jobs:
             make $MAKE_ARGS "${{ github.event.inputs.defconfig }}"
           fi
 
+          echo "=== Verifikasi Kompilasi Modul SukiSU-Nova ==="
+          make -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error" drivers/kernelsu/
+
+          echo "=== Mulai Kompilasi Kernel Penuh ==="
           set -o pipefail
           make -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error" 2>&1 | tee build.log || {
             echo "=== RINGKASAN ERROR ==="
