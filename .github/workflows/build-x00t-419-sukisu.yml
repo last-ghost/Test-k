@@ -357,7 +357,8 @@ jobs:
             make $MAKE_ARGS "${{ github.event.inputs.defconfig }}"
           fi
 
-          echo "=== Verifikasi Kompilasi Modul SukiSU-Nova ==="
+          echo "=== Generate SELinux Headers (flask.h) & Verifikasi SukiSU-Nova ==="
+          make -j$(nproc --all) $MAKE_ARGS security/selinux/
           make -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error" drivers/kernelsu/
 
           echo "=== Mulai Kompilasi Kernel Penuh ==="
