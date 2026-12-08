@@ -63,22 +63,41 @@ jobs:
         run: |
           touch .scmversion
 
-          if [ -f "arch/arm64/configs/vendor/asus/X00TD_defconfig" ]; then
-            DEFCONFIG="vendor/asus/X00TD_defconfig"
-          else
-            DEFCONFIG="X00TD_defconfig"
-          fi
-          echo "DEFCONFIG=${DEFCONFIG}" >> "$GITHUB_ENV"
+          FOUND_DEFCONFIG=$(find arch/arm64/configs -type f \( -iname "*x00td*defconfig*" -o -iname "*x00t*defconfig*" \) | head -n 1)
 
-          DEFCONFIG_PATH="arch/arm64/configs/${DEFCONFIG}"
-          sed -i '/CONFIG_LOCALVERSION_AUTO/d' "$DEFCONFIG_PATH"
-          echo "CONFIG_LOCALVERSION_AUTO=n" >> "$DEFCONFIG_PATH"
-          echo "CONFIG_KSU=y" >> "$DEFCONFIG_PATH"
-          echo "CONFIG_OVERLAY_FS=y" >> "$DEFCONFIG_PATH"
-          echo "CONFIG_TMPFS_XATTR=y" >> "$DEFCONFIG_PATH"
+          if [ -n "$FOUND_DEFCONFIG" ]; then
+            DEFCONFIG="${FOUND_DEFCONFIG#arch/arm64/configs/}"
+            DEFCONFIG_FRAG=""
+            TARGET_CFG="arch/arm64/configs/${DEFCONFIG}"
+          else
+            FRAG_FILE=$(find arch/arm64/configs -type f -iname "*x00t*.config" | head -n 1)
+            if [ -n "$FRAG_FILE" ]; then
+              DEFCONFIG_FRAG="${FRAG_FILE#arch/arm64/configs/}"
+              BASE_DEF=$(grep -Eo 'vendor/[a-zA-Z0-9_.-]+defconfig|[a-zA-Z0-9_.-]+defconfig' build.sh 2>/dev/null | head -n 1)
+              DEFCONFIG="${BASE_DEF:-vendor/sdm660-perf_defconfig}"
+              TARGET_CFG="arch/arm64/configs/${DEFCONFIG_FRAG}"
+              sed -i '/CONFIG_LOCALVERSION_AUTO/d' "arch/arm64/configs/${DEFCONFIG}"
+            else
+              echo "Error: Defconfig X00T/X00TD tidak ditemukan. Isi arch/arm64/configs:"
+              find arch/arm64/configs -maxdepth 3 -type f | sort
+              exit 1
+            fi
+          fi
+
+          echo "Terdeteksi DEFCONFIG=${DEFCONFIG} ${DEFCONFIG_FRAG}"
+          echo "DEFCONFIG=${DEFCONFIG}" >> "$GITHUB_ENV"
+          echo "DEFCONFIG_FRAG=${DEFCONFIG_FRAG}" >> "$GITHUB_ENV"
+
+          sed -i '/CONFIG_LOCALVERSION_AUTO/d' "$TARGET_CFG"
+          {
+            echo "CONFIG_LOCALVERSION_AUTO=n"
+            echo "CONFIG_KSU=y"
+            echo "CONFIG_OVERLAY_FS=y"
+            echo "CONFIG_TMPFS_XATTR=y"
+          } >> "$TARGET_CFG"
 
           if [ "${{ github.event.inputs.enable_susfs }}" = "true" ]; then
-            echo "CONFIG_KSU_SUSFS=y" >> "$DEFCONFIG_PATH"
+            echo "CONFIG_KSU_SUSFS=y" >> "$TARGET_CFG"
           fi
 
       - name: Sync Defconfig & Verify kernelrelease
@@ -104,7 +123,11 @@ jobs:
             CROSS_COMPILE_ARM32=arm-linux-gnueabi-
           )
 
-          make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+          if [ -n "$DEFCONFIG_FRAG" ]; then
+            make "${MAKE_ARGS[@]}" "$DEFCONFIG" "$DEFCONFIG_FRAG"
+          else
+            make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+          fi
           make "${MAKE_ARGS[@]}" syncconfig
 
           KREL=$(make -s "${MAKE_ARGS[@]}" kernelrelease)
