@@ -1,0 +1,422 @@
+name: Build X00TD 4.19 Kernel (Fast Cached + Auto Release)
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      root_solution:
+        description: "Pilih implementasi root"
+        type: choice
+        required: true
+        default: "finasu"
+        options:
+          - finasu
+          - ksunext-builtin
+      finasu_branch:
+        description: "FinaSU branch atau tag (contoh: master, v1.8.3)"
+        required: false
+        default: "master"
+      enable_susfs:
+        description: "Aktifkan CONFIG_KSU_SUSFS (SuSFS v2.3.0 bawaan tree)"
+        type: boolean
+        default: true
+      lto_mode:
+        description: "Mode LTO (thinlto = cepat & optimal, none = tercepat untuk tes, default = bawaan defconfig)"
+        type: choice
+        required: true
+        default: "thinlto"
+        options:
+          - thinlto
+          - none
+          - default
+      force_refresh_sources:
+        description: "Centang untuk update ulang branch src-kernel, src-finasu, dan src-anykernel3 dari upstream"
+        type: boolean
+        default: false
+      force_refresh_clang:
+        description: "Centang untuk download ulang Clang dan timpa file di Release toolchain-cache"
+        type: boolean
+        default: false
+      clang_url:
+        description: "URL tarball Clang (default: AOSP Clang r498229b / 17.0.4)"
+        required: false
+        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-14.0.0_r75/clang-r498229b.tar.gz"
+
+env:
+  KERNEL_REPO: "https://github.com/rusakseven/RSKSevenProject-X00TD-419"
+  KERNEL_BRANCH: "rskseven-4.19"
+  FINASU_REPO: "https://github.com/LyraVoid/FinaSU"
+  ANYKERNEL_REPO: "https://github.com/osm0sis/AnyKernel3"
+  ANYKERNEL_BRANCH: "master"
+  TOOLCHAIN_RELEASE_TAG: "toolchain-cache"
+  TZ: "Asia/Jakarta"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Install Minimal Build Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ccache libelf-dev
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-x00td-${{ github.event.inputs.lto_mode }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-x00td-${{ github.event.inputs.lto_mode }}-
+
+      - name: Parallel Setup (Clang Release + Source Branches)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SELF_REPO="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          FORCE_SRC="${{ github.event.inputs.force_refresh_sources }}"
+          FORCE_CLANG="${{ github.event.inputs.force_refresh_clang }}"
+          CLANG_URL="${{ github.event.inputs.clang_url }}"
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global http.postBuffer 524288000
+
+          setup_clang() {
+            local asset
+            asset="$(basename "${CLANG_URL%%\?*}")"
+            [ -z "$asset" ] && asset="clang-toolchain.tar.gz"
+
+            local need_upload=false
+            if [ "$FORCE_CLANG" != "true" ]; then
+              if gh release download "$TOOLCHAIN_RELEASE_TAG" \
+                --repo "${{ github.repository }}" \
+                --pattern "$asset" \
+                --dir . 2>/dev/null; then
+                echo "[Clang] Diambil dari Release $TOOLCHAIN_RELEASE_TAG."
+              else
+                need_upload=true
+              fi
+            else
+              need_upload=true
+            fi
+
+            if [ ! -f "$asset" ]; then
+              echo "[Clang] Mengunduh dari upstream..."
+              curl -LSs "$CLANG_URL" -o "$asset"
+              need_upload=true
+            fi
+
+            if [ "$need_upload" = "true" ]; then
+              echo "[Clang] Menyimpan $asset ke Release $TOOLCHAIN_RELEASE_TAG..."
+              if gh release view "$TOOLCHAIN_RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+                gh release upload "$TOOLCHAIN_RELEASE_TAG" "$asset" \
+                  --repo "${{ github.repository }}" \
+                  --clobber
+              else
+                gh release create "$TOOLCHAIN_RELEASE_TAG" "$asset" \
+                  --repo "${{ github.repository }}" \
+                  --title "Toolchain Cache (Jangan Dihapus)" \
+                  --notes "Penyimpanan permanen tarball Clang untuk build kernel X00TD." \
+                  --prerelease
+              fi
+            fi
+
+            mkdir -p clang
+            tar -xf "$asset" -C clang
+            rm -f "$asset"
+
+            if [ ! -f clang/bin/clang ]; then
+              local subdir
+              subdir=$(find clang -mindepth 1 -maxdepth 1 -type d | head -n 1)
+              if [ -n "$subdir" ] && [ -f "$subdir/bin/clang" ]; then
+                mv "$subdir"/* clang/
+                rmdir "$subdir"
+              fi
+            fi
+
+            "${{ github.workspace }}/clang/bin/clang" --version
+          }
+
+          sync_branch() {
+            local branch_name="$1"
+            local upstream_url="$2"
+            local upstream_ref="$3"
+            local dest_dir="$4"
+            local track_rev_count="$5"
+
+            rm -rf "$dest_dir"
+
+            if [ "$FORCE_SRC" != "true" ] && git ls-remote --heads "$SELF_REPO" "$branch_name" | grep -q "refs/heads/${branch_name}"; then
+              echo "[Source] Mengambil $dest_dir dari branch $branch_name..."
+              git clone -q --depth=1 -b "$branch_name" "$SELF_REPO" "$dest_dir"
+              return 0
+            fi
+
+            echo "[Source] Mengunduh $dest_dir dari upstream ($upstream_ref)..."
+            if [ "$track_rev_count" = "true" ]; then
+              git clone -q -b "$upstream_ref" "$upstream_url" "$dest_dir"
+              local rev_count
+              rev_count=$(git -C "$dest_dir" rev-list --count HEAD)
+              echo "$rev_count" > "$dest_dir/.finasu_rev_count"
+              echo "[Source] Commit count FinaSU: $rev_count"
+            else
+              git clone -q --depth=1 -b "$upstream_ref" "$upstream_url" "$dest_dir"
+            fi
+
+            rm -rf "$dest_dir/.git" "$dest_dir/.github"
+
+            pushd "$dest_dir" >/dev/null
+            git init -q -b "$branch_name"
+            git add -f -A
+            git commit -q -m "Cache ${branch_name} from ${upstream_url} (${upstream_ref})"
+            git push -q --force "$SELF_REPO" "HEAD:refs/heads/${branch_name}"
+            popd >/dev/null
+            echo "[Source] Branch $branch_name tersimpan."
+          }
+
+          setup_clang &
+          PID_CLANG=$!
+
+          sync_branch "src-kernel" "$KERNEL_REPO" "$KERNEL_BRANCH" "kernel" "false" &
+          PID_KERNEL=$!
+
+          sync_branch "src-finasu" "$FINASU_REPO" "${{ github.event.inputs.finasu_branch }}" "FinaSU-src" "true" &
+          PID_FINASU=$!
+
+          sync_branch "src-anykernel3" "$ANYKERNEL_REPO" "$ANYKERNEL_BRANCH" "AnyKernel3" "false" &
+          PID_AK3=$!
+
+          wait "$PID_CLANG"
+          wait "$PID_KERNEL"
+          wait "$PID_FINASU"
+          wait "$PID_AK3"
+
+      - name: Setup Root Integration
+        working-directory: kernel
+        run: |
+          if [ "${{ github.event.inputs.root_solution }}" = "finasu" ]; then
+            echo "Mengganti KernelSU-Next bawaan dengan FinaSU dari branch src-finasu..."
+            rm -rf KernelSU-Next* drivers/kernelsu FinaSU
+            cp -a "${{ github.workspace }}/FinaSU-src" FinaSU
+
+            if [ -f "FinaSU/.finasu_rev_count" ]; then
+              REV_COUNT=$(cat FinaSU/.finasu_rev_count)
+              for mk in FinaSU/kernel/Makefile FinaSU/kernel/Kbuild; do
+                if [ -f "$mk" ]; then
+                  sed -i -E "s/git([^|;]*)rev-list --count HEAD/echo ${REV_COUNT}/g" "$mk"
+                fi
+              done
+            fi
+
+            ln -sfn ../FinaSU/kernel drivers/kernelsu
+            sed -i '/KernelSU-Next/d' drivers/Makefile drivers/Kconfig
+            grep -q "kernelsu/" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+            grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          else
+            echo "Menggunakan KernelSU-Next v3.2.0-legacy bawaan RSKSevenProject..."
+          fi
+
+      - name: Configure Kernel, Strip -dirty & Verify kernelrelease
+        working-directory: kernel
+        run: |
+          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          touch .scmversion
+
+          FOUND_DEFCONFIG=$(find arch/arm64/configs -type f \( -iname "*x00td*defconfig*" -o -iname "*x00t*defconfig*" \) | head -n 1)
+          if [ -n "$FOUND_DEFCONFIG" ]; then
+            DEFCONFIG="${FOUND_DEFCONFIG#arch/arm64/configs/}"
+            DEFCONFIG_FRAG=""
+          else
+            FRAG_FILE=$(find arch/arm64/configs -type f -iname "*x00t*.config" | head -n 1)
+            if [ -n "$FRAG_FILE" ]; then
+              DEFCONFIG_FRAG="${FRAG_FILE#arch/arm64/configs/}"
+              DEFCONFIG="vendor/sdm660-perf_defconfig"
+            else
+              echo "Error: Defconfig X00T/X00TD tidak ditemukan."
+              exit 1
+            fi
+          fi
+
+          echo "Terdeteksi DEFCONFIG=${DEFCONFIG} ${DEFCONFIG_FRAG}"
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+
+          if [ -n "$DEFCONFIG_FRAG" ]; then
+            make "${MAKE_ARGS[@]}" "$DEFCONFIG" "$DEFCONFIG_FRAG"
+          else
+            make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+          fi
+
+          # Konfigurasi bersih via scripts/config
+          ./scripts/config --file out/.config \
+            --disable LOCALVERSION_AUTO \
+            --enable KSU \
+            --enable OVERLAY_FS \
+            --enable TMPFS_XATTR \
+            --disable DEBUG_INFO \
+            --disable DEBUG_INFO_BTF
+
+          if [ "${{ github.event.inputs.enable_susfs }}" = "true" ]; then
+            ./scripts/config --file out/.config --enable KSU_SUSFS
+          else
+            ./scripts/config --file out/.config --disable KSU_SUSFS
+          fi
+
+          LTO_MODE="${{ github.event.inputs.lto_mode }}"
+          if [ "$LTO_MODE" = "thinlto" ]; then
+            ./scripts/config --file out/.config \
+              --enable LTO_CLANG \
+              --enable THINLTO \
+              --disable LTO_NONE
+          elif [ "$LTO_MODE" = "none" ]; then
+            ./scripts/config --file out/.config \
+              --disable LTO \
+              --disable LTO_CLANG \
+              --disable THINLTO \
+              --enable LTO_NONE
+          fi
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+          make "${MAKE_ARGS[@]}" syncconfig
+
+          KREL=$(make -s "${MAKE_ARGS[@]}" kernelrelease)
+          echo "KREL=${KREL}" >> "$GITHUB_ENV"
+          echo "Kernel release string: $KREL"
+
+          if [[ "$KREL" == *"-dirty"* ]]; then
+            echo "Error: tag -dirty masih terdeteksi ($KREL)"
+            exit 1
+          fi
+
+      - name: Compile Kernel
+        working-directory: kernel
+        run: |
+          export CCACHE_DIR="${{ github.workspace }}/.ccache"
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_COMPRESS=1
+          export CCACHE_COMPRESSLEVEL=1
+          export CCACHE_NOHASHDIR=1
+          export CCACHE_SLOPPINESS=time_macros,file_macro,include_file_mtime
+          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER="farizz"
+          export KBUILD_BUILD_HOST="github-actions"
+
+          mkdir -p "$CCACHE_DIR"
+          ccache -M 800M
+          ccache -z
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC="ccache clang"
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+
+          make -j"$(nproc --all)" "${MAKE_ARGS[@]}"
+          ccache -s
+
+      - name: Package with AnyKernel3 (X00TD)
+        run: |
+          OUT_DIR="${{ github.workspace }}/kernel/out/arch/arm64/boot"
+
+          if [ -f "$OUT_DIR/Image.gz-dtb" ]; then
+            cp "$OUT_DIR/Image.gz-dtb" AnyKernel3/
+          elif [ -f "$OUT_DIR/Image.gz" ]; then
+            cp "$OUT_DIR/Image.gz" AnyKernel3/
+            [ -f "$OUT_DIR/dtb.img" ] && cp "$OUT_DIR/dtb.img" AnyKernel3/
+            [ -f "$OUT_DIR/dtbo.img" ] && cp "$OUT_DIR/dtbo.img" AnyKernel3/
+          else
+            echo "Error: Kernel image tidak ditemukan di $OUT_DIR"
+            exit 1
+          fi
+
+          cd AnyKernel3
+
+          cat << 'EOF' > anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=RSKSevenProject 4.19 (FinaSU) for X00TD by farizz
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=X00TD
+          device.name2=X00T
+          device.name3=ASUS_X00TD
+          device.name4=ASUS_X00T
+          device.name5=ZB601KL
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          ### AnyKernel install
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+          . tools/ak3-core.sh;
+
+          # boot install (hanya mengganti kernel image, ramdisk ROM tetap utuh)
+          split_boot;
+          flash_boot;
+          EOF
+
+          BUILD_DATE=$(date +"%Y%m%d-%H%M")
+          if [ "${{ github.event.inputs.root_solution }}" = "finasu" ]; then
+            ZIP_NAME="FinaSU-RSKSeven-X00TD-4.19-${BUILD_DATE}.zip"
+          else
+            ZIP_NAME="RSKSeven-KSUNext-X00TD-4.19-${BUILD_DATE}.zip"
+          fi
+
+          zip -r9 "../${ZIP_NAME}" * -x .git .github README.md '*placeholder'
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "BUILD_TAG=v4.19-${BUILD_DATE}-${{ github.run_number }}" >> "$GITHUB_ENV"
+
+      - name: Publish Kernel to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$BUILD_TAG" "$ZIP_NAME" \
+            --repo "${{ github.repository }}" \
+            --latest \
+            --title "$ZIP_NAME" \
+            --notes "Kernel: ${KREL} | Root: ${{ github.event.inputs.root_solution }} (${{ github.event.inputs.finasu_branch }}) | SuSFS: ${{ github.event.inputs.enable_susfs }} | LTO: ${{ github.event.inputs.lto_mode }}"
