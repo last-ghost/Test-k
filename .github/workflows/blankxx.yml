@@ -4,21 +4,23 @@ on:
   workflow_dispatch:
     inputs:
       finasu_branch:
-        description: "FinaSU branch or tag (e.g., master, v1.8.3)"
+        description: "FinaSU branch atau tag (contoh: master, v1.8.3)"
         required: false
         default: "master"
+      clang_url:
+        description: "URL tarball Clang (default: ElectroWizard Clang 18.1.8 dari Tiktodz)"
+        required: false
+        default: "https://github.com/Tiktodz/electrowizard-clang/releases/download/ElectroWizard-Clang-18.1.8-release/ElectroWizard-Clang-18.1.8.tar.gz"
       enable_susfs:
-        description: "Enable CONFIG_KSU_SUSFS in defconfig (requires SUSFS 4.19 patches in tree)"
+        description: "Aktifkan CONFIG_KSU_SUSFS (butuh patch SUSFS 4.19 di source)"
         type: boolean
         default: false
 
 env:
-  KERNEL_REPO: "https://github.com/Tiktodz/android_kernel_asus_sdm636"
-  KERNEL_BRANCH: "tzy"
-  DEFCONFIG: "X00TD_defconfig"
+  KERNEL_REPO: "https://github.com/Tiktodz/android_kernel_asus_sdm660"
+  KERNEL_BRANCH: "main"
   ANYKERNEL_REPO: "https://github.com/osm0sis/AnyKernel3"
   ANYKERNEL_BRANCH: "master"
-  CLANG_URL: "https://github.com/ZyCromerZ/Clang/releases/download/18.0.0-20240225-release/Clang-18.0.0-20240225.tar.gz"
   TZ: "Asia/Jakarta"
 
 jobs:
@@ -42,12 +44,13 @@ jobs:
         run: |
           git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
 
-      - name: Download ZyCromerZ Clang 18
+      - name: Download ElectroWizard Clang 18.1.8
         run: |
           mkdir -p clang
-          curl -LSs "$CLANG_URL" -o clang.tar.gz
-          tar -xzf clang.tar.gz -C clang
-          rm clang.tar.gz
+          curl -LSs "${{ github.event.inputs.clang_url }}" -o clang_archive
+          tar -xf clang_archive -C clang
+          rm clang_archive
+          "${{ github.workspace }}/clang/bin/clang" --version
 
       - name: Integrate FinaSU
         working-directory: kernel
@@ -58,14 +61,18 @@ jobs:
       - name: Strip -dirty Tag & Configure Defconfig
         working-directory: kernel
         run: |
-          # Create empty .scmversion in kernel root to suppress git-based -dirty suffix
           touch .scmversion
 
+          if [ -f "arch/arm64/configs/vendor/asus/X00TD_defconfig" ]; then
+            DEFCONFIG="vendor/asus/X00TD_defconfig"
+          else
+            DEFCONFIG="X00TD_defconfig"
+          fi
+          echo "DEFCONFIG=${DEFCONFIG}" >> "$GITHUB_ENV"
+
           DEFCONFIG_PATH="arch/arm64/configs/${DEFCONFIG}"
-          # Remove any existing CONFIG_LOCALVERSION_AUTO line before setting it to n
           sed -i '/CONFIG_LOCALVERSION_AUTO/d' "$DEFCONFIG_PATH"
           echo "CONFIG_LOCALVERSION_AUTO=n" >> "$DEFCONFIG_PATH"
-
           echo "CONFIG_KSU=y" >> "$DEFCONFIG_PATH"
           echo "CONFIG_OVERLAY_FS=y" >> "$DEFCONFIG_PATH"
           echo "CONFIG_TMPFS_XATTR=y" >> "$DEFCONFIG_PATH"
@@ -104,7 +111,7 @@ jobs:
           echo "Kernel release string: $KREL"
 
           if [[ "$KREL" == *"-dirty"* ]]; then
-            echo "Error: -dirty tag is still present in kernelrelease ($KREL)"
+            echo "Error: tag -dirty masih terdeteksi ($KREL)"
             exit 1
           fi
 
@@ -147,7 +154,7 @@ jobs:
             [ -f "$OUT_DIR/dtb.img" ] && cp "$OUT_DIR/dtb.img" AnyKernel3/
             [ -f "$OUT_DIR/dtbo.img" ] && cp "$OUT_DIR/dtbo.img" AnyKernel3/
           else
-            echo "Error: Kernel image not found in $OUT_DIR"
+            echo "Error: Kernel image tidak ditemukan di $OUT_DIR"
             exit 1
           fi
 
