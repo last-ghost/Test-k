@@ -1,287 +1,287 @@
-name: Build Kernel 4.19 X00T (KernelSU-Next + SuSFS)
+name: Build X00TD 4.19 Kernel (Cached + Auto Release)
+
+permissions:
+  contents: write
 
 on:
   workflow_dispatch:
     inputs:
-      kernel_repo:
-        description: 'URL Repo Kernel 4.19 X00T (sdm660-4.19)'
+      root_solution:
+        description: "Pilih implementasi root"
+        type: choice
         required: true
-        default: 'https://github.com/SonicBSV/android_kernel_asus_sdm660-4.19'
-      kernel_branch:
-        description: 'Branch Kernel'
-        required: true
-        default: 'lineage-23.2'
-      base_defconfig:
-        description: 'Base Defconfig (kosongkan jika defconfig utama sudah standalone)'
+        default: "finasu"
+        options:
+          - finasu
+          - ksunext-builtin
+      finasu_branch:
+        description: "FinaSU branch atau tag (contoh: master, v1.8.3)"
         required: false
-        default: 'vendor/sdm660-perf_defconfig'
-      defconfig:
-        description: 'Defconfig X00T relatif dari arch/arm64/configs/'
-        required: true
-        default: 'vendor/asus/X00TD_defconfig'
-      ksun_branch:
-        description: 'Branch KernelSU-Next (next-susfs untuk SuSFS, next tanpa SuSFS)'
-        required: true
-        default: 'next-susfs'
-      susfs_branch:
-        description: 'Branch susfs4ksu'
-        required: true
-        default: 'kernel-4.19'
+        default: "master"
       enable_susfs:
-        description: 'Aktifkan Auto-Patch SuSFS 4.19'
+        description: "Aktifkan CONFIG_KSU_SUSFS (SuSFS v2.3.0 bawaan tree)"
         type: boolean
         default: true
+      cache_tag:
+        description: "Ubah nilai ini (misal v1 -> v2) jika ingin memaksa download ulang source/Clang"
+        required: false
+        default: "v1"
+      clang_url:
+        description: "URL tarball Clang (default: AOSP Clang r498229b / 17.0.4)"
+        required: false
+        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-14.0.0_r75/clang-r498229b.tar.gz"
+
+env:
+  KERNEL_REPO: "https://github.com/rusakseven/RSKSevenProject-X00TD-419"
+  KERNEL_BRANCH: "rskseven-4.19"
+  ANYKERNEL_REPO: "https://github.com/osm0sis/AnyKernel3"
+  ANYKERNEL_BRANCH: "master"
+  TZ: "Asia/Jakarta"
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+
     steps:
-      - name: Maximize Build Space
+      - name: Free Disk Space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h
 
-      - name: Install Dependencies
+      - name: Install Build Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             bc bison build-essential ccache cpio curl flex git \
-            libelf-dev libssl-dev lld llvm patch python3 python-is-python3 \
-            unzip wget zip xz-utils
+            libelf-dev libssl-dev lld python3 tar unzip wget zip zstd
 
-      - name: Clone Kernel Source
-        run: |
-          git clone --depth=1 --recursive -b "${{ github.event.inputs.kernel_branch }}" "${{ github.event.inputs.kernel_repo }}" kernel
+      - name: Cache AOSP Clang
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: clang
+          key: clang-${{ github.event.inputs.cache_tag }}-${{ github.event.inputs.clang_url }}
 
-      - name: Verify Defconfig
-        working-directory: kernel
-        run: |
-          if [ ! -f "arch/arm64/configs/${{ github.event.inputs.defconfig }}" ]; then
-            echo "Defconfig '${{ github.event.inputs.defconfig }}' tidak ditemukan!"
-            find arch/arm64/configs -iname "*X00T*" -o -iname "*sdm660*"
-            exit 1
-          fi
-          if [ -n "${{ github.event.inputs.base_defconfig }}" ] && [ ! -f "arch/arm64/configs/${{ github.event.inputs.base_defconfig }}" ]; then
-            echo "Base defconfig '${{ github.event.inputs.base_defconfig }}' tidak ditemukan!"
-            exit 1
-          fi
-
-      - name: Clone Toolchain (ZyC Clang Latest)
+      - name: Download AOSP Clang (Jika Belum Ada di Cache)
+        if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
           mkdir -p clang
-          cd clang
-          CLANG_URL=$(curl -s https://api.github.com/repos/ZyCromerZ/Clang/releases/latest | grep -oP '"browser_download_url":\s*"\K[^"]+\.tar\.gz' | head -n 1)
-          echo "Downloading: $CLANG_URL"
-          wget -q "$CLANG_URL" -O clang.tar.gz
-          tar -xf clang.tar.gz
-          rm -f clang.tar.gz
-          ./bin/clang --version
+          curl -LSs "${{ github.event.inputs.clang_url }}" -o clang_archive
+          tar -xf clang_archive -C clang
+          rm clang_archive
 
-      - name: Integrate KernelSU-Next
+          if [ ! -f clang/bin/clang ]; then
+            SUBDIR=$(find clang -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            if [ -n "$SUBDIR" ] && [ -f "$SUBDIR/bin/clang" ]; then
+              mv "$SUBDIR"/* clang/
+              rmdir "$SUBDIR"
+            fi
+          fi
+
+      - name: Verify Clang
+        run: "${{ github.workspace }}/clang/bin/clang" --version
+
+      - name: Cache Kernel, FinaSU & AnyKernel3 Sources
+        id: cache-sources
+        uses: actions/cache@v4
+        with:
+          path: cached-sources
+          key: sources-${{ github.event.inputs.cache_tag }}-${{ env.KERNEL_BRANCH }}-${{ github.event.inputs.finasu_branch }}
+
+      - name: Clone Sources (Jika Belum Ada di Cache)
+        if: steps.cache-sources.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p cached-sources
+          git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" cached-sources/kernel
+          git clone --depth=1 -b "${{ github.event.inputs.finasu_branch }}" "https://github.com/LyraVoid/FinaSU" cached-sources/FinaSU
+          git clone --depth=1 -b "$ANYKERNEL_BRANCH" "$ANYKERNEL_REPO" cached-sources/AnyKernel3
+
+      - name: Prepare Working Directories from Cache
+        run: |
+          rm -rf kernel AnyKernel3
+          cp -a cached-sources/kernel kernel
+          cp -a cached-sources/AnyKernel3 AnyKernel3
+
+      - name: Setup Root Integration
         working-directory: kernel
         run: |
-          rm -rf KernelSU KernelSU-Next drivers/kernelsu
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "${{ github.event.inputs.ksun_branch }}"
-
-      - name: Auto-Patch SuSFS (Kernel 4.19)
-        if: ${{ github.event.inputs.enable_susfs == 'true' }}
-        run: |
-          git clone --depth=1 -b "${{ github.event.inputs.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
-
-          cp -v susfs4ksu/kernel_patches/fs/* kernel/fs/
-          cp -v susfs4ksu/kernel_patches/include/linux/* kernel/include/linux/
-
-          cd kernel
-          PATCH_FILE="../susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch"
-          if [ -f "$PATCH_FILE" ]; then
-            echo "Applying $PATCH_FILE ..."
-            patch -p1 --fuzz=3 < "$PATCH_FILE" || true
+          if [ "${{ github.event.inputs.root_solution }}" = "finasu" ]; then
+            echo "Mengganti KernelSU-Next bawaan dengan FinaSU dari cache..."
+            rm -rf KernelSU-Next* drivers/kernelsu FinaSU
+            cp -a "${{ github.workspace }}/cached-sources/FinaSU" FinaSU
+            ln -sfn ../FinaSU/kernel drivers/kernelsu
+            grep -q "kernelsu" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+            grep -q "kernelsu/Kconfig" drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           else
-            echo "File patch 4.19 tidak ditemukan! Daftar patch tersedia:"
-            ls -la ../susfs4ksu/kernel_patches/
-            exit 1
+            echo "Menggunakan KernelSU-Next v3.2.0-legacy bawaan RSKSevenProject..."
           fi
 
-      - name: Fix SuSFS Rejects (fs/namespace.c)
-        if: ${{ github.event.inputs.enable_susfs == 'true' }}
+      - name: Strip -dirty Tag & Configure Defconfig
         working-directory: kernel
         run: |
-          if [ -f "fs/namespace.c.rej" ]; then
-            python3 - <<'EOF'
-          import re, sys
+          touch .scmversion
 
-          with open("fs/namespace.c", "r") as f:
-              content = f.read()
+          FOUND_DEFCONFIG=$(find arch/arm64/configs -type f \( -iname "*x00td*defconfig*" -o -iname "*x00t*defconfig*" \) | head -n 1)
 
-          # Fix Hunk #7 (cocok untuk argumen 'name' maupun 'fc->source ?: "none"')
-          pat7 = re.compile(r'^([ \t]*)mnt\s*=\s*alloc_vfsmnt\s*\(([^)]+)\)\s*;', re.MULTILINE)
-
-          def repl_hunk7(m):
-              arg = m.group(2).strip()
-              if "old->mnt_devname" in arg:
-                  return m.group(0)
-              return f"""#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-          \tif (unlikely(susfs_is_current_ksu_domain())) {{
-          \t\tmnt = alloc_vfsmnt({arg}, true, 0);
-          \t\tgoto bypass_orig_flow;
-          \t}}
-          \tmnt = alloc_vfsmnt({arg}, false, 0);
-          bypass_orig_flow:
-          #else
-          \tmnt = alloc_vfsmnt({arg});
-          #endif"""
-
-          # Fix Hunk #9 (clone_mnt)
-          pat9 = re.compile(r'^([ \t]*)mnt\s*=\s*alloc_vfsmnt\s*\(\s*old->mnt_devname\s*\)\s*;', re.MULTILINE)
-          new_hunk9 = """#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-          \tbool is_current_ksu_domain = susfs_is_current_ksu_domain();
-          \tbool is_current_zygote_domain = susfs_is_current_zygote_domain();
-
-          \tif (unlikely(is_current_ksu_domain)) {
-          \t\tif (!(flag & CL_COPY_MNT_NS)) {
-          \t\t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);
-          \t\t\tgoto bypass_orig_flow;
-          \t\t}
-          \t\tmnt = alloc_vfsmnt(old->mnt_devname, true, old->mnt_id);
-          \t\tif (mnt) {
-          \t\t\tmnt->mnt.susfs_mnt_id_backup = DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE;
-          \t\t}
-          \t\tgoto bypass_orig_flow;
-          \t}
-          \tif (likely(is_current_zygote_domain) && (old->mnt_id >= DEFAULT_SUS_MNT_ID)) {
-          \t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);
-          \t\tgoto bypass_orig_flow;
-          \t}
-          \tif ((flag & CL_COPY_MNT_NS) && (old->mnt_id >= DEFAULT_SUS_MNT_ID)) {
-          \t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);
-          \t\tgoto bypass_orig_flow;
-          \t}
-          \tmnt = alloc_vfsmnt(old->mnt_devname, false, 0);
-          bypass_orig_flow:
-          #else
-          \tmnt = alloc_vfsmnt(old->mnt_devname);
-          #endif"""
-
-          content_new = pat7.sub(repl_hunk7, content, count=1)
-          assert content_new != content, "Hunk #7 gagal diterapkan!"
-          content = content_new
-
-          content_new = pat9.sub(new_hunk9, content, count=1)
-          assert content_new != content, "Hunk #9 gagal diterapkan!"
-          content = content_new
-
-          with open("fs/namespace.c", "w") as f:
-              f.write(content)
-
-          print("Berhasil menambal Hunk #7 (fc->source) dan Hunk #9 di fs/namespace.c!")
-          EOF
-            rm -f fs/namespace.c.rej
-          fi
-
-          REJ_FILES=$(find . -name "*.rej")
-          if [ -n "$REJ_FILES" ]; then
-            echo "::warning::Masih ada file .rej tersisa:"
-            echo "$REJ_FILES"
-            exit 1
+          if [ -n "$FOUND_DEFCONFIG" ]; then
+            DEFCONFIG="${FOUND_DEFCONFIG#arch/arm64/configs/}"
+            DEFCONFIG_FRAG=""
+            TARGET_CFG="arch/arm64/configs/${DEFCONFIG}"
           else
-            echo "Semua patch SuSFS bersih tanpa .rej!"
+            FRAG_FILE=$(find arch/arm64/configs -type f -iname "*x00t*.config" | head -n 1)
+            if [ -n "$FRAG_FILE" ]; then
+              DEFCONFIG_FRAG="${FRAG_FILE#arch/arm64/configs/}"
+              DEFCONFIG="vendor/sdm660-perf_defconfig"
+              TARGET_CFG="arch/arm64/configs/${DEFCONFIG_FRAG}"
+              sed -i '/CONFIG_LOCALVERSION_AUTO/d' "arch/arm64/configs/${DEFCONFIG}"
+            else
+              echo "Error: Defconfig X00T/X00TD tidak ditemukan."
+              exit 1
+            fi
           fi
 
-      - name: Configure Defconfig (KernelSU-Next + SuSFS)
-        working-directory: kernel
-        run: |
-          DEFCONFIG_PATH="arch/arm64/configs/${{ github.event.inputs.defconfig }}"
+          echo "DEFCONFIG=${DEFCONFIG}" >> "$GITHUB_ENV"
+          echo "DEFCONFIG_FRAG=${DEFCONFIG_FRAG}" >> "$GITHUB_ENV"
 
-          sed -i '/CONFIG_KSU/d' "$DEFCONFIG_PATH"
+          sed -i -E '/CONFIG_(LOCALVERSION_AUTO|KSU|KSU_SUSFS|OVERLAY_FS|TMPFS_XATTR)[= ]/d' "$TARGET_CFG"
 
-          cat <<EOF >> "$DEFCONFIG_PATH"
-          CONFIG_KSU=y
-          CONFIG_KPROBES=y
-          CONFIG_HAVE_KPROBES=y
-          CONFIG_KPROBE_EVENTS=y
-          CONFIG_KALLSYMS=y
-          CONFIG_KALLSYMS_ALL=y
-          CONFIG_OVERLAY_FS=y
-          EOF
+          {
+            echo "CONFIG_LOCALVERSION_AUTO=n"
+            echo "CONFIG_KSU=y"
+            echo "CONFIG_OVERLAY_FS=y"
+            echo "CONFIG_TMPFS_XATTR=y"
+          } >> "$TARGET_CFG"
 
           if [ "${{ github.event.inputs.enable_susfs }}" = "true" ]; then
-            cat <<EOF >> "$DEFCONFIG_PATH"
-          CONFIG_KSU_SUSFS=y
-          CONFIG_KSU_SUSFS_SUS_PATH=y
-          CONFIG_KSU_SUSFS_SUS_MOUNT=y
-          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
-          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
-          CONFIG_KSU_SUSFS_SUS_KSTAT=y
-          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
-          CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
-          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-          CONFIG_KSU_SUSFS_ENABLE_LOG=y
-          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
-          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
-          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
-          EOF
+            echo "CONFIG_KSU_SUSFS=y" >> "$TARGET_CFG"
+          else
+            echo "CONFIG_KSU_SUSFS=n" >> "$TARGET_CFG"
           fi
 
-      - name: Build Kernel 4.19
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-x00td-${{ github.run_id }}
+          restore-keys: |
+            ccache-x00td-
+
+      - name: Sync Defconfig & Verify kernelrelease
         working-directory: kernel
         run: |
-          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export PATH="${{ github.workspace }}/clang/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
-          export KBUILD_BUILD_USER="Faris"
-          export KBUILD_BUILD_HOST="GitHub-Actions"
 
-          MAKE_ARGS="O=out ARCH=arm64 CC=clang LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
 
-          if [ -n "${{ github.event.inputs.base_defconfig }}" ]; then
-            make $MAKE_ARGS "${{ github.event.inputs.base_defconfig }}" "${{ github.event.inputs.defconfig }}"
+          if [ -n "$DEFCONFIG_FRAG" ]; then
+            make "${MAKE_ARGS[@]}" "$DEFCONFIG" "$DEFCONFIG_FRAG"
           else
-            make $MAKE_ARGS "${{ github.event.inputs.defconfig }}"
+            make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+          fi
+          make "${MAKE_ARGS[@]}" syncconfig
+
+          KREL=$(make -s "${MAKE_ARGS[@]}" kernelrelease)
+          echo "KREL=${KREL}" >> "$GITHUB_ENV"
+          echo "Kernel release string: $KREL"
+
+          if [[ "$KREL" == *"-dirty"* ]]; then
+            echo "Error: tag -dirty masih terdeteksi ($KREL)"
+            exit 1
           fi
 
-          echo "=== Generate SELinux Headers (flask.h) & Verifikasi KernelSU-Next ==="
-          make -j$(nproc --all) $MAKE_ARGS security/selinux/
-          make -k -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error" drivers/kernelsu/
-
-          echo "=== Mulai Kompilasi Kernel Penuh ==="
-          set -o pipefail
-          make -j$(nproc --all) $MAKE_ARGS KCFLAGS="-Wno-error" 2>&1 | tee build.log || {
-            echo "=== RINGKASAN ERROR ==="
-            grep -iE "error:|fatal error:|undefined reference" build.log | tail -n 30
-            exit 1
-          }
-
-      - name: Package with AnyKernel3
+      - name: Compile Kernel
+        working-directory: kernel
         run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          export CCACHE_DIR="${{ github.workspace }}/.ccache"
+          export PATH="/usr/lib/ccache:${{ github.workspace }}/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER="farizz"
+          export KBUILD_BUILD_HOST="github-actions"
 
-          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
-          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/g' AnyKernel3/anykernel.sh
-          sed -i 's/is_slot_device=0;/is_slot_device=auto;/g' AnyKernel3/anykernel.sh
+          ccache -M 4G
+          ccache -z
 
-          BOOT_OUT="kernel/out/arch/arm64/boot"
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC="ccache clang"
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
 
-          if [ -f "$BOOT_OUT/Image.gz-dtb" ]; then
-            cp "$BOOT_OUT/Image.gz-dtb" AnyKernel3/
-          elif [ -f "$BOOT_OUT/Image.gz" ]; then
-            cp "$BOOT_OUT/Image.gz" AnyKernel3/
-          elif [ -f "$BOOT_OUT/Image" ]; then
-            cp "$BOOT_OUT/Image" AnyKernel3/
+          make -j"$(nproc --all)" "${MAKE_ARGS[@]}"
+          ccache -s
+
+      - name: Package with AnyKernel3 (X00TD)
+        run: |
+          OUT_DIR="${{ github.workspace }}/kernel/out/arch/arm64/boot"
+
+          if [ -f "$OUT_DIR/Image.gz-dtb" ]; then
+            cp "$OUT_DIR/Image.gz-dtb" AnyKernel3/
+          elif [ -f "$OUT_DIR/Image.gz" ]; then
+            cp "$OUT_DIR/Image.gz" AnyKernel3/
+            [ -f "$OUT_DIR/dtb.img" ] && cp "$OUT_DIR/dtb.img" AnyKernel3/
+            [ -f "$OUT_DIR/dtbo.img" ] && cp "$OUT_DIR/dtbo.img" AnyKernel3/
           else
-            echo "Kernel image tidak ditemukan di $BOOT_OUT"
+            echo "Error: Kernel image tidak ditemukan di $OUT_DIR"
             exit 1
           fi
-
-          [ -f "$BOOT_OUT/dtb.img" ] && cp "$BOOT_OUT/dtb.img" AnyKernel3/
-          [ -f "$BOOT_OUT/dtbo.img" ] && cp "$BOOT_OUT/dtbo.img" AnyKernel3/
 
           cd AnyKernel3
-          ZIP_NAME="Kernel-4.19-X00T-KSUN-SuSFS-$(date +%Y%m%d-%H%M).zip"
-          zip -r9 "../$ZIP_NAME" * -x .git README.md *placeholder
-          echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
+          sed -i -E 's|^([[:space:]]*)(do\.devicecheck)=.*|\1\2=1|I' anykernel.sh
+          sed -i -E 's|^([[:space:]]*)(device\.name1)=.*|\1\2=X00TD|I' anykernel.sh
+          sed -i -E 's|^([[:space:]]*)(device\.name2)=.*|\1\2=X00T|I' anykernel.sh
+          sed -i -E 's|^([[:space:]]*)(device\.name3)=.*|\1\2=ASUS_X00TD|I' anykernel.sh
+          sed -i -E 's|^([[:space:]]*)(device\.name4)=.*|\1\2=ASUS_X00T|I' anykernel.sh
+          sed -i -E 's|^([[:space:]]*)(block)=.*|\1\2=/dev/block/bootdevice/by-name/boot;|I' anykernel.sh
+          sed -i -E 's|^([[:space:]]*)(is_slot_device)=.*|\1\2=0;|I' anykernel.sh
 
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.ZIP_NAME }}
-          path: ${{ env.ZIP_NAME }}
+          if grep -qi "omap_hsmmc" anykernel.sh; then
+            echo "Error: block partition di anykernel.sh belum terganti!"
+            grep -i "block=" anykernel.sh
+            exit 1
+          fi
+
+          BUILD_DATE=$(date +"%Y%m%d-%H%M")
+          if [ "${{ github.event.inputs.root_solution }}" = "finasu" ]; then
+            ZIP_NAME="FinaSU-RSKSeven-X00TD-4.19-${BUILD_DATE}.zip"
+          else
+            ZIP_NAME="RSKSeven-KSUNext-X00TD-4.19-${BUILD_DATE}.zip"
+          fi
+
+          zip -r9 "../${ZIP_NAME}" * -x .git .github README.md '*placeholder'
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "BUILD_TAG=v4.19-${BUILD_DATE}" >> "$GITHUB_ENV"
+
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$BUILD_TAG" "$ZIP_NAME" \
+            --title "$ZIP_NAME" \
+            --notes "Kernel: ${KREL} | Root: ${{ github.event.inputs.root_solution }} (${{ github.event.inputs.finasu_branch }}) | SuSFS: ${{ github.event.inputs.enable_susfs }}"
