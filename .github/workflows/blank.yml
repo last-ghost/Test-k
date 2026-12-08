@@ -23,7 +23,7 @@ on:
         type: boolean
         default: true
       cache_tag:
-        description: "Ubah nilai ini (misal v1 -> v2) untuk paksa download ulang source/Clang"
+        description: "Ubah nilai ini (misal v1 ke v2) untuk paksa download ulang source/Clang"
         required: false
         default: "v1"
       clang_url:
@@ -79,7 +79,8 @@ jobs:
           fi
 
       - name: Verify Clang
-        run: "${{ github.workspace }}/clang/bin/clang" --version
+        run: |
+          "${{ github.workspace }}/clang/bin/clang" --version
 
       - name: Cache Kernel, FinaSU & AnyKernel3 Sources
         id: cache-sources
@@ -112,7 +113,6 @@ jobs:
             cp -a "${{ github.workspace }}/cached-sources/FinaSU" FinaSU
             ln -sfn ../FinaSU/kernel drivers/kernelsu
 
-            # Pastikan drivers/Makefile & drivers/Kconfig hanya mengarah ke drivers/kernelsu
             sed -i '/KernelSU-Next/d' drivers/Makefile drivers/Kconfig
             grep -q "kernelsu/" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
             grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
@@ -260,7 +260,6 @@ jobs:
 
           cd AnyKernel3
 
-          # Tulis ulang anykernel.sh khusus X00TD (tanpa patch ramdisk Galaxy Nexus)
           cat << 'EOF' > anykernel.sh
           ### AnyKernel3 Ramdisk Mod Script
           ## osm0sis @ xda-developers
