@@ -23,7 +23,7 @@ on:
         type: boolean
         default: true
       cache_tag:
-        description: "Ubah nilai ini (misal v1 -> v2) jika ingin memaksa download ulang source/Clang"
+        description: "Ubah nilai ini (misal v1 -> v2) untuk paksa download ulang source/Clang"
         required: false
         default: "v1"
       clang_url:
@@ -93,7 +93,8 @@ jobs:
         run: |
           mkdir -p cached-sources
           git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" cached-sources/kernel
-          git clone --depth=1 -b "${{ github.event.inputs.finasu_branch }}" "https://github.com/LyraVoid/FinaSU" cached-sources/FinaSU
+          # Tanpa --depth=1 agar git rev-list untuk KSU_VERSION FinaSU terbaca benar
+          git clone -b "${{ github.event.inputs.finasu_branch }}" "https://github.com/LyraVoid/FinaSU" cached-sources/FinaSU
           git clone --depth=1 -b "$ANYKERNEL_BRANCH" "$ANYKERNEL_REPO" cached-sources/AnyKernel3
 
       - name: Prepare Working Directories from Cache
@@ -110,8 +111,11 @@ jobs:
             rm -rf KernelSU-Next* drivers/kernelsu FinaSU
             cp -a "${{ github.workspace }}/cached-sources/FinaSU" FinaSU
             ln -sfn ../FinaSU/kernel drivers/kernelsu
-            grep -q "kernelsu" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
-            grep -q "kernelsu/Kconfig" drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+            # Pastikan drivers/Makefile & drivers/Kconfig hanya mengarah ke drivers/kernelsu
+            sed -i '/KernelSU-Next/d' drivers/Makefile drivers/Kconfig
+            grep -q "kernelsu/" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+            grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           else
             echo "Menggunakan KernelSU-Next v3.2.0-legacy bawaan RSKSevenProject..."
           fi
@@ -133,20 +137,21 @@ jobs:
               DEFCONFIG_FRAG="${FRAG_FILE#arch/arm64/configs/}"
               DEFCONFIG="vendor/sdm660-perf_defconfig"
               TARGET_CFG="arch/arm64/configs/${DEFCONFIG_FRAG}"
-              sed -i '/CONFIG_LOCALVERSION_AUTO/d' "arch/arm64/configs/${DEFCONFIG}"
+              sed -i -E '/CONFIG_LOCALVERSION_AUTO([= ]|$)/d' "arch/arm64/configs/${DEFCONFIG}"
             else
               echo "Error: Defconfig X00T/X00TD tidak ditemukan."
               exit 1
             fi
           fi
 
+          echo "Terdeteksi DEFCONFIG=${DEFCONFIG} ${DEFCONFIG_FRAG}"
           echo "DEFCONFIG=${DEFCONFIG}" >> "$GITHUB_ENV"
           echo "DEFCONFIG_FRAG=${DEFCONFIG_FRAG}" >> "$GITHUB_ENV"
 
-          sed -i -E '/CONFIG_(LOCALVERSION_AUTO|KSU|KSU_SUSFS|OVERLAY_FS|TMPFS_XATTR)[= ]/d' "$TARGET_CFG"
+          sed -i -E '/CONFIG_(LOCALVERSION_AUTO|KSU|KSU_SUSFS|OVERLAY_FS|TMPFS_XATTR)([= ]|$)/d' "$TARGET_CFG"
 
           {
-            echo "CONFIG_LOCALVERSION_AUTO=n"
+            echo "# CONFIG_LOCALVERSION_AUTO is not set"
             echo "CONFIG_KSU=y"
             echo "CONFIG_OVERLAY_FS=y"
             echo "CONFIG_TMPFS_XATTR=y"
@@ -155,7 +160,7 @@ jobs:
           if [ "${{ github.event.inputs.enable_susfs }}" = "true" ]; then
             echo "CONFIG_KSU_SUSFS=y" >> "$TARGET_CFG"
           else
-            echo "CONFIG_KSU_SUSFS=n" >> "$TARGET_CFG"
+            echo "# CONFIG_KSU_SUSFS is not set" >> "$TARGET_CFG"
           fi
 
       - name: Cache ccache
@@ -209,13 +214,14 @@ jobs:
         working-directory: kernel
         run: |
           export CCACHE_DIR="${{ github.workspace }}/.ccache"
+          export CCACHE_COMPILERCHECK=content
           export PATH="/usr/lib/ccache:${{ github.workspace }}/clang/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
           export KBUILD_BUILD_USER="farizz"
           export KBUILD_BUILD_HOST="github-actions"
 
-          ccache -M 4G
+          ccache -M 1.5G
           ccache -z
 
           MAKE_ARGS=(
@@ -253,19 +259,43 @@ jobs:
           fi
 
           cd AnyKernel3
-          sed -i -E 's|^([[:space:]]*)(do\.devicecheck)=.*|\1\2=1|I' anykernel.sh
-          sed -i -E 's|^([[:space:]]*)(device\.name1)=.*|\1\2=X00TD|I' anykernel.sh
-          sed -i -E 's|^([[:space:]]*)(device\.name2)=.*|\1\2=X00T|I' anykernel.sh
-          sed -i -E 's|^([[:space:]]*)(device\.name3)=.*|\1\2=ASUS_X00TD|I' anykernel.sh
-          sed -i -E 's|^([[:space:]]*)(device\.name4)=.*|\1\2=ASUS_X00T|I' anykernel.sh
-          sed -i -E 's|^([[:space:]]*)(block)=.*|\1\2=/dev/block/bootdevice/by-name/boot;|I' anykernel.sh
-          sed -i -E 's|^([[:space:]]*)(is_slot_device)=.*|\1\2=0;|I' anykernel.sh
 
-          if grep -qi "omap_hsmmc" anykernel.sh; then
-            echo "Error: block partition di anykernel.sh belum terganti!"
-            grep -i "block=" anykernel.sh
-            exit 1
-          fi
+          # Tulis ulang anykernel.sh khusus X00TD (tanpa patch ramdisk Galaxy Nexus)
+          cat << 'EOF' > anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=RSKSevenProject 4.19 (FinaSU) for X00TD by farizz
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=X00TD
+          device.name2=X00T
+          device.name3=ASUS_X00TD
+          device.name4=ASUS_X00T
+          device.name5=ZB601KL
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          ### AnyKernel install
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+          . tools/ak3-core.sh;
+
+          # boot install (hanya mengganti kernel image, ramdisk ROM tetap utuh)
+          split_boot;
+          flash_boot;
+          EOF
 
           BUILD_DATE=$(date +"%Y%m%d-%H%M")
           if [ "${{ github.event.inputs.root_solution }}" = "finasu" ]; then
@@ -276,12 +306,13 @@ jobs:
 
           zip -r9 "../${ZIP_NAME}" * -x .git .github README.md '*placeholder'
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
-          echo "BUILD_TAG=v4.19-${BUILD_DATE}" >> "$GITHUB_ENV"
+          echo "BUILD_TAG=v4.19-${BUILD_DATE}-${{ github.run_number }}" >> "$GITHUB_ENV"
 
       - name: Publish to GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "$BUILD_TAG" "$ZIP_NAME" \
+            --repo "${{ github.repository }}" \
             --title "$ZIP_NAME" \
             --notes "Kernel: ${KREL} | Root: ${{ github.event.inputs.root_solution }} (${{ github.event.inputs.finasu_branch }}) | SuSFS: ${{ github.event.inputs.enable_susfs }}"
