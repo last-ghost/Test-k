@@ -55,16 +55,57 @@ jobs:
           FINASU_REF="${{ github.event.inputs.finasu_branch || 'master' }}"
           curl -LSs "https://raw.githubusercontent.com/LyraVoid/FinaSU/${FINASU_REF}/kernel/setup.sh" | bash -s "${FINASU_REF}"
 
-      - name: Configure Defconfig
+      - name: Strip -dirty Tag & Configure Defconfig
         working-directory: kernel
         run: |
+          # Create empty .scmversion in kernel root to suppress git-based -dirty suffix
+          touch .scmversion
+
           DEFCONFIG_PATH="arch/arm64/configs/${DEFCONFIG}"
+          # Remove any existing CONFIG_LOCALVERSION_AUTO line before setting it to n
+          sed -i '/CONFIG_LOCALVERSION_AUTO/d' "$DEFCONFIG_PATH"
+          echo "CONFIG_LOCALVERSION_AUTO=n" >> "$DEFCONFIG_PATH"
+
           echo "CONFIG_KSU=y" >> "$DEFCONFIG_PATH"
           echo "CONFIG_OVERLAY_FS=y" >> "$DEFCONFIG_PATH"
           echo "CONFIG_TMPFS_XATTR=y" >> "$DEFCONFIG_PATH"
 
           if [ "${{ github.event.inputs.enable_susfs }}" = "true" ]; then
             echo "CONFIG_KSU_SUSFS=y" >> "$DEFCONFIG_PATH"
+          fi
+
+      - name: Sync Defconfig & Verify kernelrelease
+        working-directory: kernel
+        run: |
+          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+          make "${MAKE_ARGS[@]}" syncconfig
+
+          KREL=$(make -s "${MAKE_ARGS[@]}" kernelrelease)
+          echo "Kernel release string: $KREL"
+
+          if [[ "$KREL" == *"-dirty"* ]]; then
+            echo "Error: -dirty tag is still present in kernelrelease ($KREL)"
+            exit 1
           fi
 
       - name: Compile Kernel
@@ -92,7 +133,6 @@ jobs:
             CROSS_COMPILE_ARM32=arm-linux-gnueabi-
           )
 
-          make "${MAKE_ARGS[@]}" "$DEFCONFIG"
           make -j"$(nproc --all)" "${MAKE_ARGS[@]}"
 
       - name: Package with AnyKernel3
@@ -114,7 +154,7 @@ jobs:
           cd AnyKernel3
           BUILD_DATE=$(date +"%Y%m%d-%H%M")
           ZIP_NAME="FinaSU-X00TD-4.19-${BUILD_DATE}.zip"
-          zip -r9 "../${ZIP_NAME}" * -x .git README.md '*placeholder'
+          zip -r9 "../${ZIP_NAME}" * -x .git .github README.md '*placeholder'
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
 
       - name: Upload Flashable Zip
