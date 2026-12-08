@@ -1,24 +1,32 @@
-name: Build X00TD 4.19 Kernel (FinaSU)
+name: Build X00TD 4.19 Kernel (RSKSeven + FinaSU)
 
 on:
   workflow_dispatch:
     inputs:
+      root_solution:
+        description: "Pilih implementasi root"
+        type: choice
+        required: true
+        default: "finasu"
+        options:
+          - finasu
+          - ksunext-builtin
       finasu_branch:
-        description: "FinaSU branch atau tag (contoh: master, v1.8.3)"
+        description: "FinaSU branch atau tag (jika memilih finasu)"
         required: false
         default: "master"
-      clang_url:
-        description: "URL tarball Clang (default: ElectroWizard Clang 18.1.8 dari Tiktodz)"
-        required: false
-        default: "https://github.com/Tiktodz/electrowizard-clang/releases/download/ElectroWizard-Clang-18.1.8-release/ElectroWizard-Clang-18.1.8.tar.gz"
       enable_susfs:
-        description: "Aktifkan CONFIG_KSU_SUSFS (butuh patch SUSFS 4.19 di source)"
+        description: "Aktifkan CONFIG_KSU_SUSFS (SuSFS v2.3.0 bawaan tree)"
         type: boolean
-        default: false
+        default: true
+      clang_url:
+        description: "URL tarball Clang (default: AOSP Clang r498229b / 17.0.4)"
+        required: false
+        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-14.0.0_r75/clang-r498229b.tar.gz"
 
 env:
-  KERNEL_REPO: "https://github.com/Tiktodz/android_kernel_asus_sdm660"
-  KERNEL_BRANCH: "main"
+  KERNEL_REPO: "https://github.com/rusakseven/RSKSevenProject-X00TD-419"
+  KERNEL_BRANCH: "rskseven-4.19"
   ANYKERNEL_REPO: "https://github.com/osm0sis/AnyKernel3"
   ANYKERNEL_BRANCH: "master"
   TZ: "Asia/Jakarta"
@@ -44,19 +52,34 @@ jobs:
         run: |
           git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
 
-      - name: Download ElectroWizard Clang 18.1.8
+      - name: Download AOSP Clang 17.0.4 (r498229b)
         run: |
           mkdir -p clang
           curl -LSs "${{ github.event.inputs.clang_url }}" -o clang_archive
           tar -xf clang_archive -C clang
           rm clang_archive
+
+          if [ ! -f clang/bin/clang ]; then
+            SUBDIR=$(find clang -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            if [ -n "$SUBDIR" ] && [ -f "$SUBDIR/bin/clang" ]; then
+              mv "$SUBDIR"/* clang/
+              rmdir "$SUBDIR"
+            fi
+          fi
+
           "${{ github.workspace }}/clang/bin/clang" --version
 
-      - name: Integrate FinaSU
+      - name: Setup Root Integration
         working-directory: kernel
         run: |
-          FINASU_REF="${{ github.event.inputs.finasu_branch || 'master' }}"
-          curl -LSs "https://raw.githubusercontent.com/LyraVoid/FinaSU/${FINASU_REF}/kernel/setup.sh" | bash -s "${FINASU_REF}"
+          if [ "${{ github.event.inputs.root_solution }}" = "finasu" ]; then
+            echo "Menghapus KernelSU-Next bawaan dan memasang FinaSU..."
+            rm -rf KernelSU-Next* drivers/kernelsu
+            FINASU_REF="${{ github.event.inputs.finasu_branch || 'master' }}"
+            curl -LSs "https://raw.githubusercontent.com/LyraVoid/FinaSU/${FINASU_REF}/kernel/setup.sh" | bash -s "${FINASU_REF}"
+          else
+            echo "Menggunakan KernelSU-Next v3.2.0-legacy bawaan RSKSevenProject..."
+          fi
 
       - name: Strip -dirty Tag & Configure Defconfig
         working-directory: kernel
@@ -73,12 +96,11 @@ jobs:
             FRAG_FILE=$(find arch/arm64/configs -type f -iname "*x00t*.config" | head -n 1)
             if [ -n "$FRAG_FILE" ]; then
               DEFCONFIG_FRAG="${FRAG_FILE#arch/arm64/configs/}"
-              BASE_DEF=$(grep -Eo 'vendor/[a-zA-Z0-9_.-]+defconfig|[a-zA-Z0-9_.-]+defconfig' build.sh 2>/dev/null | head -n 1)
-              DEFCONFIG="${BASE_DEF:-vendor/sdm660-perf_defconfig}"
+              DEFCONFIG="vendor/sdm660-perf_defconfig"
               TARGET_CFG="arch/arm64/configs/${DEFCONFIG_FRAG}"
               sed -i '/CONFIG_LOCALVERSION_AUTO/d' "arch/arm64/configs/${DEFCONFIG}"
             else
-              echo "Error: Defconfig X00T/X00TD tidak ditemukan. Isi arch/arm64/configs:"
+              echo "Error: Defconfig X00T/X00TD tidak ditemukan."
               find arch/arm64/configs -maxdepth 3 -type f | sort
               exit 1
             fi
@@ -88,7 +110,8 @@ jobs:
           echo "DEFCONFIG=${DEFCONFIG}" >> "$GITHUB_ENV"
           echo "DEFCONFIG_FRAG=${DEFCONFIG_FRAG}" >> "$GITHUB_ENV"
 
-          sed -i '/CONFIG_LOCALVERSION_AUTO/d' "$TARGET_CFG"
+          sed -i -E '/CONFIG_(LOCALVERSION_AUTO|KSU|KSU_SUSFS|OVERLAY_FS|TMPFS_XATTR)[= ]/d' "$TARGET_CFG"
+
           {
             echo "CONFIG_LOCALVERSION_AUTO=n"
             echo "CONFIG_KSU=y"
@@ -98,6 +121,8 @@ jobs:
 
           if [ "${{ github.event.inputs.enable_susfs }}" = "true" ]; then
             echo "CONFIG_KSU_SUSFS=y" >> "$TARGET_CFG"
+          else
+            echo "CONFIG_KSU_SUSFS=n" >> "$TARGET_CFG"
           fi
 
       - name: Sync Defconfig & Verify kernelrelease
@@ -165,7 +190,7 @@ jobs:
 
           make -j"$(nproc --all)" "${MAKE_ARGS[@]}"
 
-      - name: Package with AnyKernel3
+      - name: Package with AnyKernel3 (X00TD)
         run: |
           git clone --depth=1 -b "$ANYKERNEL_BRANCH" "$ANYKERNEL_REPO" AnyKernel3
           OUT_DIR="${{ github.workspace }}/kernel/out/arch/arm64/boot"
@@ -182,8 +207,22 @@ jobs:
           fi
 
           cd AnyKernel3
+          # Sesuaikan anykernel.sh untuk ASUS ZenFone Max Pro M1 (X00TD / A-only)
+          sed -i 's/do.devicecheck=1/do.devicecheck=1/' anykernel.sh
+          sed -i 's/device.name1=.*/device.name1=X00TD/' anykernel.sh
+          sed -i 's/device.name2=.*/device.name2=X00T/' anykernel.sh
+          sed -i 's/device.name3=.*/device.name3=ASUS_X00TD/' anykernel.sh
+          sed -i 's/device.name4=.*/device.name4=ASUS_X00T/' anykernel.sh
+          sed -i 's|block=.*|block=/dev/block/bootdevice/by-name/boot;|' anykernel.sh
+          sed -i 's/is_slot_device=1/is_slot_device=0/' anykernel.sh
+
           BUILD_DATE=$(date +"%Y%m%d-%H%M")
-          ZIP_NAME="FinaSU-X00TD-4.19-${BUILD_DATE}.zip"
+          if [ "${{ github.event.inputs.root_solution }}" = "finasu" ]; then
+            ZIP_NAME="FinaSU-RSKSeven-X00TD-4.19-${BUILD_DATE}.zip"
+          else
+            ZIP_NAME="RSKSeven-KSUNext-X00TD-4.19-${BUILD_DATE}.zip"
+          fi
+
           zip -r9 "../${ZIP_NAME}" * -x .git .github README.md '*placeholder'
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
 
