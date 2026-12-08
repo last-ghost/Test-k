@@ -1,0 +1,125 @@
+name: Build X00TD 4.19 Kernel (FinaSU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      finasu_branch:
+        description: "FinaSU branch or tag (e.g., master, v1.8.3)"
+        required: false
+        default: "master"
+      enable_susfs:
+        description: "Enable CONFIG_KSU_SUSFS in defconfig (requires SUSFS 4.19 patches in tree)"
+        type: boolean
+        default: false
+
+env:
+  KERNEL_REPO: "https://github.com/Tiktodz/android_kernel_asus_sdm636"
+  KERNEL_BRANCH: "tzy"
+  DEFCONFIG: "X00TD_defconfig"
+  ANYKERNEL_REPO: "https://github.com/osm0sis/AnyKernel3"
+  ANYKERNEL_BRANCH: "master"
+  CLANG_URL: "https://github.com/ZyCromerZ/Clang/releases/download/18.0.0-20240225-release/Clang-18.0.0-20240225.tar.gz"
+  TZ: "Asia/Jakarta"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache cpio curl flex git \
+            libelf-dev libssl-dev lld python3 tar unzip wget zip zstd
+
+      - name: Clone Kernel Source
+        run: |
+          git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
+
+      - name: Download ZyCromerZ Clang 18
+        run: |
+          mkdir -p clang
+          curl -LSs "$CLANG_URL" -o clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+          rm clang.tar.gz
+
+      - name: Integrate FinaSU
+        working-directory: kernel
+        run: |
+          FINASU_REF="${{ github.event.inputs.finasu_branch || 'master' }}"
+          curl -LSs "https://raw.githubusercontent.com/LyraVoid/FinaSU/${FINASU_REF}/kernel/setup.sh" | bash -s "${FINASU_REF}"
+
+      - name: Configure Defconfig
+        working-directory: kernel
+        run: |
+          DEFCONFIG_PATH="arch/arm64/configs/${DEFCONFIG}"
+          echo "CONFIG_KSU=y" >> "$DEFCONFIG_PATH"
+          echo "CONFIG_OVERLAY_FS=y" >> "$DEFCONFIG_PATH"
+          echo "CONFIG_TMPFS_XATTR=y" >> "$DEFCONFIG_PATH"
+
+          if [ "${{ github.event.inputs.enable_susfs }}" = "true" ]; then
+            echo "CONFIG_KSU_SUSFS=y" >> "$DEFCONFIG_PATH"
+          fi
+
+      - name: Compile Kernel
+        working-directory: kernel
+        run: |
+          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER="farizz"
+          export KBUILD_BUILD_HOST="github-actions"
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+          make -j"$(nproc --all)" "${MAKE_ARGS[@]}"
+
+      - name: Package with AnyKernel3
+        run: |
+          git clone --depth=1 -b "$ANYKERNEL_BRANCH" "$ANYKERNEL_REPO" AnyKernel3
+          OUT_DIR="${{ github.workspace }}/kernel/out/arch/arm64/boot"
+
+          if [ -f "$OUT_DIR/Image.gz-dtb" ]; then
+            cp "$OUT_DIR/Image.gz-dtb" AnyKernel3/
+          elif [ -f "$OUT_DIR/Image.gz" ]; then
+            cp "$OUT_DIR/Image.gz" AnyKernel3/
+            [ -f "$OUT_DIR/dtb.img" ] && cp "$OUT_DIR/dtb.img" AnyKernel3/
+            [ -f "$OUT_DIR/dtbo.img" ] && cp "$OUT_DIR/dtbo.img" AnyKernel3/
+          else
+            echo "Error: Kernel image not found in $OUT_DIR"
+            exit 1
+          fi
+
+          cd AnyKernel3
+          BUILD_DATE=$(date +"%Y%m%d-%H%M")
+          ZIP_NAME="FinaSU-X00TD-4.19-${BUILD_DATE}.zip"
+          zip -r9 "../${ZIP_NAME}" * -x .git README.md '*placeholder'
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload Flashable Zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}
+          retention-days: 7
